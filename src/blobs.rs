@@ -388,42 +388,51 @@ fn local_snapshot_size(root: &Path) -> Result<Option<u64>> {
     Ok(size)
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct ListingEntry {
+    name: String,
+    path: String,
+    is_dir: bool,
+    size: i64,
+}
+
+fn inspect_directory(config: &Path, root: &str, flags: &[&str]) -> Result<Vec<u8>> {
+    let out = rclone(config)?
+        .args(["lsjson", "--no-modtime", "--no-mimetype"])
+        .args(flags)
+        .args(["--", root])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()?;
+    ensure!(
+        out.status.success() && out.stderr.is_empty(),
+        "cannot inspect remote directory"
+    );
+    Ok(out.stdout)
+}
+
+fn list_directory(config: &Path, root: &str) -> Result<Vec<ListingEntry>> {
+    let entries: Vec<ListingEntry> = serde_json::from_slice(&inspect_directory(config, root, &[])?)
+        .map_err(|_| anyhow::anyhow!("invalid remote directory listing"))?;
+    for entry in &entries {
+        ensure!(
+            entry.path == entry.name && !entry.name.is_empty() && !entry.name.contains('/'),
+            "invalid remote entry"
+        );
+    }
+    Ok(entries)
+}
+
 fn remote_snapshot_size(config: &Path, root: &str) -> Result<Option<u64>> {
     // lsjson on a file can succeed with a one-element listing. Require a real
     // directory first; --links also exposes a symlink root on named local stores.
-    let inspect = |flags: &[&str]| -> Result<Vec<u8>> {
-        let out = rclone(config)?
-            .args(["lsjson", "--no-modtime", "--no-mimetype"])
-            .args(flags)
-            .args(["--", root])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .output()?;
-        ensure!(
-            out.status.success() && out.stderr.is_empty(),
-            "cannot inspect repository root"
-        );
-        Ok(out.stdout)
-    };
-    #[derive(Deserialize)]
-    #[serde(rename_all = "PascalCase")]
-    struct Entry {
-        name: String,
-        path: String,
-        is_dir: bool,
-        size: i64,
-    }
-    let stat: Entry = serde_json::from_slice(&inspect(&["--stat", "--links"])?)
-        .map_err(|_| anyhow::anyhow!("invalid repository stat"))?;
+    let stat: ListingEntry =
+        serde_json::from_slice(&inspect_directory(config, root, &["--stat", "--links"])?)
+            .map_err(|_| anyhow::anyhow!("invalid repository stat"))?;
     ensure!(stat.is_dir, "expected repository directory");
-    let entries: Vec<Entry> = serde_json::from_slice(&inspect(&[])?)
-        .map_err(|_| anyhow::anyhow!("invalid repository listing"))?;
     let mut size = None;
-    for entry in entries {
-        ensure!(
-            entry.path == entry.name && !entry.name.is_empty() && !entry.name.contains('/'),
-            "invalid repository entry"
-        );
+    for entry in list_directory(config, root)? {
         if snapshot_name(&entry.name)? {
             ensure!(
                 !entry.is_dir && size.is_none(),
@@ -494,6 +503,25 @@ fn rclone(config: &Path) -> Result<Command> {
     Ok(cmd)
 }
 
+// Bucket backends can report a missing key as a virtual directory with Size=-1.
+// Listing the immediate parent (including directories) distinguishes that case
+// from a real directory. Never use a failed or ambiguous listing as permission
+// to upload, or pass a directory to `cat`, which could concatenate its children.
+fn listed_object_size(config: &Path, object: &str) -> Result<Option<u64>> {
+    let (parent, leaf) = object.rsplit_once('/').context("missing remote parent")?;
+    let mut size = None;
+    for entry in list_directory(config, parent)? {
+        if entry.name.eq_ignore_ascii_case(leaf) {
+            ensure!(
+                entry.name == leaf && !entry.is_dir && size.is_none(),
+                "unexpected remote object"
+            );
+            size = Some(u64::try_from(entry.size).context("unknown remote object size")?);
+        }
+    }
+    Ok(size)
+}
+
 fn remote_size(config: &Path, object: &str) -> Result<Option<u64>> {
     // cat can concatenate a directory. Require an exact regular object first.
     let stat = rclone(config)?
@@ -520,16 +548,19 @@ fn remote_size(config: &Path, object: &str) -> Result<Option<u64>> {
     #[serde(rename_all = "PascalCase")]
     struct Stat {
         name: String,
-        size: u64,
+        size: i64,
         is_dir: bool,
     }
     let info: Stat =
         serde_json::from_slice(&stat.stdout).map_err(|_| anyhow::anyhow!("invalid remote stat"))?;
-    ensure!(
-        !info.is_dir && object.rsplit(['/', ':']).next() == Some(info.name.as_str()),
-        "unexpected remote object"
-    );
-    Ok(Some(info.size))
+    let exact = object.rsplit(['/', ':']).next() == Some(info.name.as_str());
+    if info.is_dir && info.size == -1 && (info.name.is_empty() || exact) {
+        return listed_object_size(config, object);
+    }
+    ensure!(!info.is_dir && exact, "unexpected remote object");
+    Ok(Some(
+        u64::try_from(info.size).context("unknown remote object size")?,
+    ))
 }
 
 pub(crate) fn read_remote(

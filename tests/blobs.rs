@@ -186,6 +186,105 @@ fn offline_rclone_local_provider() -> Result<()> {
     Ok(())
 }
 
+// Bucket backends can stat a missing object as an empty directory. Exercise
+// the actual CLI with an isolated rclone double, including the post-put read.
+#[test]
+fn bucket_stat_requires_an_unambiguous_parent_listing() -> Result<()> {
+    let dir = tempdir()?;
+    let root = dir.path();
+    config(root)?;
+    let script = root.join("rclone");
+    let id = token("txt");
+    fs::write(
+        &script,
+        format!(
+            r#"#!/bin/sh
+case "$*" in
+  *lsjson*--stat*"stage:mock/ba/{id}")
+    echo stat >>calls
+    if [ -f written ]; then echo '{{"Name":"{id}","Size":3,"IsDir":false}}';
+    else read -r response <stat.json; echo "$response"; fi ;;
+  *lsjson*"-- stage:mock/ba")
+    echo list >>calls
+    read -r response <list.json; echo "$response"
+    read -r code <code; exit "$code" ;;
+  *copyto*--ignore-existing*--immutable*"stage:mock/ba/{id}")
+    echo copy >>calls
+    : >written ;;
+  *cat*"stage:mock/ba/{id}") echo cat >>calls; printf abc ;;
+  *) echo unexpected >>calls; exit 1 ;;
+esac
+"#
+        ),
+    )?;
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o700))?;
+    let entry = |name: &str, size: i64, dir: bool| serde_json::json!({"Name":name,"Path":name,"Size":size,"IsDir":dir});
+    let virtual_dir = entry("", -1, true);
+    let named_dir = entry(&id, -1, true);
+    let file = entry(&id, 3, false);
+    let unknown = entry(&id, -1, false);
+    let absent = "stat\nlist\ncopy\nstat\ncat\n";
+    let blocked = "stat\nlist\n";
+    for (stat, listing, code, calls) in [
+        (&virtual_dir, "[]".into(), 0, absent),
+        (
+            &named_dir,
+            format!("[{}]", entry("other", -1, true)),
+            0,
+            absent,
+        ),
+        (&named_dir, format!("[{named_dir}]"), 0, blocked),
+        (
+            &virtual_dir,
+            format!("[{}]", entry(&id.to_uppercase(), 3, false)),
+            0,
+            blocked,
+        ),
+        (&virtual_dir, format!("[{file},{named_dir}]"), 0, blocked),
+        (&virtual_dir, format!("[{file}]"), 0, "stat\nlist\ncat\n"),
+        (&virtual_dir, format!("[{file},{file}]"), 0, blocked),
+        (&virtual_dir, format!("[{unknown}]"), 0, blocked),
+        (&virtual_dir, "[]".into(), 5, blocked),
+        (&virtual_dir, "[".into(), 0, blocked),
+        (&unknown, "[]".into(), 0, "stat\n"),
+        (&file, "[]".into(), 0, "stat\ncat\n"),
+    ] {
+        let work = tempdir()?;
+        let path = work.path();
+        fs::write(path.join("stat.json"), format!("{stat}\n"))?;
+        fs::write(path.join("list.json"), format!("{listing}\n"))?;
+        fs::write(path.join("code"), format!("{code}\n"))?;
+        fs::write(path.join("config.toml"), format!(
+            "library_id='{}'\n[storage]\nprovider='rclone'\nremote='stage:mock'\nrclone_config='{}'\n",
+            "a".repeat(32),root.join("mock.conf").display()))?;
+        fs::set_permissions(path.join("config.toml"), fs::Permissions::from_mode(0o600))?;
+        drop(stuffbase::Database::create(
+            path.join("library.sb"),
+            &yapsb::domain::MODEL,
+        )?);
+        fs::write(path.join("test.txt"), b"abc")?;
+        let out = Command::new(env!("CARGO_BIN_EXE_yapsb"))
+            .current_dir(path)
+            .env_clear()
+            .env("HOME", path)
+            .env("PATH", root)
+            .env("TMPDIR", path)
+            .args(["-C", ".", "put", "test.txt"])
+            .output()?;
+        assert_eq!(
+            out.status.success(),
+            calls.ends_with("cat\n"),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(fs::read_to_string(path.join("calls"))?, calls);
+        if out.status.success() {
+            assert_eq!(serde_json::from_slice::<String>(&out.stdout)?, id);
+        }
+    }
+    Ok(())
+}
+
 // Use a child test process so the fake rclone never affects other tests.
 #[test]
 fn remote_failure_stops_and_redacts() -> Result<()> {

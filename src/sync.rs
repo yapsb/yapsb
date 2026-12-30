@@ -217,6 +217,58 @@ fn extract(reader: &mut impl Read, path: &Path, size: u64) -> Result<()> {
     Ok(())
 }
 
+/// A one-time model transition cannot open the prior database with MODEL.
+/// Give the explicitly trusted old CLI only a local, pinned v2 archive. Its
+/// pull checks the hash, embedded library ID, schema and domain before install.
+pub(crate) fn verify_predecessor(cli: &Path, archive: &Path, id: &str, sha: &str) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    use std::process::Command;
+    check_hex(id, 32)?;
+    check_hex(sha, 64)?;
+    let meta = cli.symlink_metadata()?;
+    ensure!(
+        cli.is_absolute() && meta.is_file() && meta.mode() & 0o022 == 0,
+        "expected absolute trusted, non-writable-by-others 0.5 executable"
+    );
+    let temp = tempfile::tempdir()?;
+    let mut command = Command::new(cli);
+    command
+        .env_clear()
+        .current_dir(temp.path())
+        .env("TMPDIR", temp.path());
+    let version = command.arg("--version").output()?;
+    ensure!(
+        version.status.success() && version.stdout.starts_with(b"yapsb 0.5."),
+        "expected trusted YapSB 0.5 CLI"
+    );
+    let store = temp.path().join("store");
+    let dir = repository(&store, id)?;
+    fs::copy(archive, dir.join(format!("{sha}.zst")))?;
+    let restored = temp.path().join("recovered");
+    let output = Command::new(cli)
+        .env_clear()
+        .current_dir(temp.path())
+        .env("TMPDIR", temp.path())
+        .arg("-C")
+        .arg(&restored)
+        .args(["pull", "--store"])
+        .arg(&store)
+        .args(["--library-id", id, "--snapshot", sha])
+        .output()?;
+    ensure!(
+        output.status.success(),
+        "old CLI rejected the pinned predecessor"
+    );
+    let receipt: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    ensure!(
+        receipt == serde_json::json!({"library_id":id,"snapshot_sha256":sha})
+            && Config::load(&restored)?.library_id == id
+            && regular(&restored.join(SB_FILE))? > 0,
+        "predecessor recovery did not match the receipt"
+    );
+    Ok(())
+}
+
 /// Restore only a pinned snapshot into a new, independent workspace.
 pub fn pull(
     destination: &Path,

@@ -1,25 +1,28 @@
-# 离线升级旧 YapSB 导出中的原件引用
+# 历史步骤：用旧版 YapSB 离线升级原件引用到 Token
 
-仅适用于**旧 YapSB 的 `export-jsonl`**，不是更早的 YapKB 导出、导入包或可在线运行的迁移命令。只处理文件，不打开数据库、原件、后端或配置，也不建立工作区。先冻结并独立核实同一批次的导出与旧键清单，在项目外的私有隔离目录保全输入、摘要、旧程序和回退点；不要以正在使用的工作区为输入或输出。所有文件按敏感资料管理。
+> **不是 0.4 的恢复步骤。** 这里的转换只改原件键，不改旧身份和会话结构。须用与旧二进制 Blob 库匹配的旧版导出，并用仍含 `Chat` 的旧版 Token CLI（下文 `YAPSB_03` 指已核实的 0.3 程序）恢复、验证、回导和对照。已有 0.3 库请直接阅读[身份与会话迁移](identity.md)（`yapsb help guide identity`）。不要用 0.4 直接恢复本页的转换结果。
+
+仅适用于**旧 YapSB 的 `export-jsonl`**，不是更早的 YapKB 导出、导入包或可在线运行的迁移命令。`upgrade_tokens.py` 只处理文件，不打开数据库、原件、后端或配置，也不建立工作区。先冻结并独立核实同一批次的导出与旧键清单，在项目外的私有隔离目录保全输入、摘要、旧程序和回退点；不要以正在使用的工作区为输入或输出。所有文件按敏感资料管理。
 
 使用 Python 3.9+ 和已在离线环境核实的 `markdown-it-py`（合成测试使用 3.0.0）。从项目根执行：
 
 ```sh
 set -eu
+set -C
 umask 077
 python3 -B tools/test_upgrade_tokens.py
 python3 -B tools/upgrade_tokens.py convert "$OLD" "$MANIFEST" "$NEW"
 # 停在这里复核。单独授权后在全新隔离工作区 restore-jsonl，验证并重新 export-jsonl。
 # INVENTORY 是经独立核对的每行一个 hash.ext 的原件键列表，非旧清单 JSONL。
 mkdir -m700 "$STAGE"
-yapsb -C "$STAGE" restore-jsonl "$NEW" --library-id "$ID" --inventory "$INVENTORY"
-yapsb -C "$STAGE" verify
-yapsb -C "$STAGE" export-jsonl > "$REEXPORTED"
+"$YAPSB_03" -C "$STAGE" restore-jsonl "$NEW" --library-id "$ID" --inventory "$INVENTORY"
+"$YAPSB_03" -C "$STAGE" verify
+"$YAPSB_03" -C "$STAGE" export-jsonl > "$REEXPORTED"
 # REEXPORTED 必须来自新的只读导出；不能用 NEW 自证恢复成功。
 python3 -B tools/upgrade_tokens.py compare "$OLD" "$MANIFEST" "$REEXPORTED"
 ```
 
-恢复只产生默认配置和 SB 文件。保留库 ID，按[配置说明](../README.md)选择已授权后端，再验证。清单与工作区分离。若启用 Web 保存查询，应在冻结写入时通过标准 API 导出并在隔离的新指纹存储中按逆序重存，逐项比对名称、顺序、字段、布局和回放结果。不得改写旧指纹或复用旧保存库直接写入。
+恢复只产生默认配置和 SB 文件。保留库 ID，按相应旧版配置说明选择已授权后端，再验证。清单与工作区分离。若启用 Web 保存查询，应在冻结写入时通过标准 API 导出并在隔离的新指纹存储中按逆序重存，逐项比对名称、顺序、字段、布局和回放结果。不得改写旧指纹或复用旧保存库直接写入。
 
 `NEW` 必须不存在，父目录可信且支持硬链接。脚本先写入同目录私有临时文件，完成时才以不覆盖方式发布。检查退出码；失败立即停止，保留现场，不凭输出文件存在认定成功。成功仅输出汇总数字；错误不回显路径、正文或键。
 
@@ -30,3 +33,5 @@ python3 -B tools/upgrade_tokens.py compare "$OLD" "$MANIFEST" "$REEXPORTED"
 - `manifest`、`aliases` 是主键和别名数；`entities` 是实体数；`files`、`entries`、`sources`、`markdown` 是各处引用次数（共享定义按实际链接计，含已有主键链接）。`referenced` 和 `unreferenced` 按不同摘要计。未引用不等于可删除。
 
 这不能证明清单来源、原件存在、实际大小或内容一致，也不能证明服务可切换。不上传、不删除、不替换旧库；原件核验、恢复、发布、远端操作和切换须分别确认。
+
+本阶段对照通过后，若目标为 0.4，保留这一阶段的全部证据，从核实过的 0.3 工作区按[下一阶段指南](identity.md)重新导出，在另一全新目录迁移。不要复用本页的输出路径或跳过中间验证。

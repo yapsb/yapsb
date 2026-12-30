@@ -18,8 +18,17 @@ use yapsb::{
     transfer, verify_domain,
 };
 
+mod help;
+mod preview;
+mod thread;
+
 #[derive(Parser)]
-#[command(version, about = "Yet Another Personal Stuffbase")]
+#[command(
+    version,
+    about = "Yet Another Personal Stuffbase",
+    disable_help_subcommand = true,
+    after_help = help::TOPICS
+)]
 struct Cli {
     /// Workspace directory. Defaults to ~/.yapsb, never the current directory.
     #[arg(short = 'C', long)]
@@ -36,8 +45,17 @@ enum Format {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Show command usage or the offline manual.
+    #[command(after_help = help::TOPICS)]
+    Help {
+        /// Command name, model, practices or guide.
+        topic: Option<String>,
+        /// Type, Type.field or guide name.
+        item: Option<String>,
+    },
     /// Initialize a new private directory or an empty existing one.
     Init,
+    /// Show the library ID, entity count and storage provider.
     Status {
         /// Compare the working copy with its baseline and configured repository.
         #[arg(long)]
@@ -64,6 +82,8 @@ enum Command {
         #[arg(long)]
         saved_queries: Option<PathBuf>,
     },
+    /// Answer one SCGI preview on stdin/stdout. Requires -C and an authenticating gateway.
+    PreviewScgi,
     /// Validate and apply a v3 package. Use - for stdin.
     Import {
         file: PathBuf,
@@ -73,24 +93,17 @@ enum Command {
         dry_run: bool,
     },
     /// Create an unsourced local object from {type,data}.
-    Local {
-        file: PathBuf,
-    },
+    Local { file: PathBuf },
     /// Replace an unsourced local object without changing its ID or type.
-    Replace {
-        id: i64,
-        file: PathBuf,
-    },
-    Get {
-        id: i64,
-    },
-    Query {
-        file: PathBuf,
-    },
-    Source {
-        name: String,
-        id: String,
-    },
+    Replace { id: i64, file: PathBuf },
+    /// Read one entity by its library ID.
+    Get { id: i64 },
+    /// Show the root and complete reply tree containing this Post ID (parent first).
+    Thread { id: i64 },
+    /// Run a Stuffbase JSON query. Use - for stdin.
+    Query { file: PathBuf },
+    /// Look up an entity ID by source name and ID, or return null.
+    Source { name: String, id: String },
     /// Store one original through the configured provider. Use --ext for stdin.
     Put {
         file: PathBuf,
@@ -98,9 +111,7 @@ enum Command {
         ext: Option<String>,
     },
     /// Write verified bytes to stdout, never via the web listener.
-    Cat {
-        blob_id: String,
-    },
+    Cat { blob_id: String },
     /// Export a comparison stream; no original bytes.
     ExportJsonl,
     /// Rebuild from a trusted offline export in an empty directory.
@@ -118,6 +129,14 @@ enum Command {
         /// Confirm exclusive access across all rclone writers for this operation.
         #[arg(long, conflicts_with = "store")]
         single_writer: bool,
+        /// First 0.6 publication only: verify the pinned predecessor using a trusted 0.5 CLI.
+        #[arg(
+            long,
+            requires = "single_writer",
+            conflicts_with = "store",
+            value_name = "ABSOLUTE_OLD_CLI"
+        )]
+        upgrade_with: Option<PathBuf>,
     },
     /// Pull the configured snapshot, or restore a pinned backup to a NEW workspace.
     Pull {
@@ -241,6 +260,12 @@ fn main() -> Result<()> {
         directory: root,
         command,
     } = Cli::parse();
+    if let Command::Help { topic, item } = command {
+        return help::show(topic.as_deref(), item.as_deref());
+    }
+    if let Command::PreviewScgi = command {
+        return Ok(preview::run(root.as_deref())?);
+    }
     let root = if let Some(path) = root {
         std::path::absolute(path)?
     } else {
@@ -321,7 +346,15 @@ fn main() -> Result<()> {
         Command::Push {
             store: None,
             single_writer,
-        } => return output(repository::push(&root, &config, single_writer)?),
+            upgrade_with,
+        } => {
+            return output(repository::push(
+                &root,
+                &config,
+                single_writer,
+                upgrade_with.as_deref(),
+            )?)
+        }
         Command::Push {
             store: Some(store), ..
         } => return output(sync::push(&root, &Store::Local(store))?),
@@ -398,6 +431,7 @@ fn main() -> Result<()> {
         }
         Command::ExportJsonl => transfer::export(&sb, io::BufWriter::new(io::stdout().lock())),
         Command::Get { id } => output(sb.get(id)?),
+        Command::Thread { id } => output(thread::load(&sb, id)?),
         Command::Query { file } => output(sb.query(serde_json::from_slice(&bytes(&file)?)?)?),
         Command::Source { name, id } => {
             let query = json!({"class":"Base","filters":[{"field":"Base.sources","member":[{"field":"Base.sources[].name","op":"eq","value":name},{"field":"Base.sources[].id","op":"eq","value":id}]}],"limit":1});
@@ -433,7 +467,9 @@ fn main() -> Result<()> {
             io::copy(&mut data, &mut io::stdout().lock())?;
             Ok(())
         }
-        Command::Push { .. }
+        Command::Help { .. }
+        | Command::PreviewScgi
+        | Command::Push { .. }
         | Command::Pull { .. }
         | Command::Init
         | Command::RestoreJsonl { .. }

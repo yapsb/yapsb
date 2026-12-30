@@ -277,6 +277,34 @@ impl BlobStore {
         Ok(bytes)
     }
 
+    /// None means the declared size exceeds the limit. Check it before reading
+    /// any bytes, then enforce that exact size and digest during the transfer.
+    pub fn get_limited(&self, id: &BlobId, limit: u64) -> Result<Option<Vec<u8>>> {
+        let mut bytes = Vec::new();
+        let actual = match &self.0 {
+            Backend::Local(root) => {
+                let file = local_file(root, id)?;
+                let size = file.metadata()?.len();
+                if size > limit {
+                    return Ok(None);
+                }
+                bytes.try_reserve_exact(size.try_into()?)?;
+                stream(file, &mut bytes, Some(size))?
+            }
+            Backend::Remote { root, config } => {
+                let object = format!("{root}{}", id.path());
+                let size = remote_size(config, &object)?.context("missing remote object")?;
+                if size > limit {
+                    return Ok(None);
+                }
+                bytes.try_reserve_exact(size.try_into()?)?;
+                cat(config, &object, size, &mut bytes)?
+            }
+        };
+        ensure!(actual == id.digest(), "original SHA-256 mismatch");
+        Ok(Some(bytes))
+    }
+
     /// A private snapshot at offset zero. No unverified bytes reach the caller.
     pub fn open_verified(&self, id: &str) -> Result<File> {
         let mut file = tempfile::tempfile()?;

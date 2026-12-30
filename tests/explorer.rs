@@ -77,21 +77,24 @@ fn strict_import_and_increment_no_side_database() {
     cli(&["init"], "");
     cli(&["put", "-", "--ext", "txt"], "abc");
     let package = include_str!("../examples/library.json");
-    assert_eq!(cli(&["import", "-", "--dry-run"], package)["created"], 9);
+    assert_eq!(cli(&["import", "-", "--dry-run"], package)["created"], 12);
     assert_eq!(cli(&["status"], "")["entities"], 0);
-    assert_eq!(cli(&["import", "-"], package)["created"], 9);
+    assert_eq!(cli(&["import", "-"], package)["created"], 12);
+    assert_eq!(cli(&["import", "-"], package)["existing"], 12);
     let inc = include_str!("../examples/increment.yaml");
-    assert_eq!(cli(&["import", "-", "--format", "yaml"], inc)["created"], 1);
+    let delta = cli(&["import", "-", "--format", "yaml"], inc);
+    assert_eq!(delta["created"], 2);
+    assert_eq!(delta["existing"], 2);
     assert_eq!(
         cli(&["import", "-", "--format", "yaml"], inc)["existing"],
-        3
+        4
     );
+    assert_eq!(cli(&["status"], "")["entities"], 14);
     assert_eq!(cli(&["source", "demo/stage/files", "props"], ""), 3);
     let reply = cli(&["get", "3"], "");
-    assert_eq!(
-        reply["data"]["resource"]["record"]["base"]["sources"][0]["id"],
-        "props"
-    );
+    let record = &reply["data"]["content"]["record"];
+    assert_eq!(record["base"]["sources"][0]["id"], "props");
+    assert_eq!(record["tags"], json!(["排练"]));
     let mut files: Vec<_> = fs::read_dir(root)
         .unwrap()
         .map(|f| f.unwrap().file_name())

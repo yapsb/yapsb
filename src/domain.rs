@@ -121,9 +121,25 @@ macro_rules! collect_entities {
     ([$($names:ident,)*]) => { entities!($($names),*); };
 }
 
+// A fixed-width, sign-biased Token preserves the full signed List position
+// range and has the same order under textual and numeric comparisons.
+pub fn encode_position(value: i64) -> String {
+    format!("{:020}", (value as u64) ^ (1 << 63))
+}
+
+pub fn decode_position(token: &str) -> Result<i64> {
+    ensure!(
+        token.len() == 20 && token.bytes().all(|b| b.is_ascii_digit()),
+        "expected a 20-digit position; see yapsb help guide identity"
+    );
+    let biased = token.parse::<u64>().context("position out of range")?;
+    Ok((biased ^ (1 << 63)) as i64)
+}
+
 model_fields! {
     pub static MODEL;
     unique("Base.sources[].name", "Base.sources[].id");
+    unique("ChatMessage.group", "ChatMessage.position");
 
     #[derive(Default)]
     Base: Abstract {
@@ -137,24 +153,24 @@ model_fields! {
         original: Option<BlobId>,
     }
 
-    // 值：随拥有者保存，没有独立来源。
-    ResourceEntry: Value {
-        resource: Link<Resource>,
-        title: Option<Text>,
-    }
-
     FileEntry: Value {
         title: Text,
         blob: BlobId,
     }
 
-    // 当时的账号与署名；同一账号可以有不同历史署名。
+    Member: Value {
+        identity: Link<Identity>,
+        role: Option<Token>,
+    }
+
+    // members 为 None 表示原子身份；Some(空集) 仍是群体，允许匿名。
     Identity: Entity {
         #[serde(default)] base: Parent<Base>,
         namespace: Option<Token>,
         value: Option<Token>,
         name: Option<Token>,
         relation: Option<Token>,
+        members: Option<Set<Member>>,
     }
 
     // 由人整理的联系人；不同联系人可以关联同一身份。
@@ -175,46 +191,38 @@ model_fields! {
         created: Option<DateTime>,
         creator: Option<Link<Identity>>,
         #[serde(default)] subjects: Set<Link<Contact>>,
-    }
-
-    // 来源记录可保留附件原名，整理稿可另有标题。
-    #[derive(Default)]
-    Resource: Abstract {
-        #[serde(default)] record: Parent<Record>,
-        title: Option<Text>,
         #[serde(default)] tags: Set<Token>,
     }
 
+    // 内容不持有传播记录；正文、附件等角色在使用方声明。
+    #[derive(Default)]
+    Content: Abstract {
+        #[serde(default)] record: Parent<Record>,
+        title: Option<Text>,
+    }
+
     File: Entity {
-        #[serde(default)] resource: Parent<Resource>,
+        #[serde(default)] content: Parent<Content>,
         blob: BlobId,
     }
 
     FileCollection: Entity {
-        #[serde(default)] resource: Parent<Resource>,
+        #[serde(default)] content: Parent<Content>,
         entries: List<FileEntry>,
     }
 
-    #[derive(Default)]
-    Message: Abstract {
-        #[serde(default)] record: Parent<Record>,
-        body: Option<Markdown>,
-        #[serde(default)] files: List<ResourceEntry>,
-    }
-
-    // 创作与发布：同一篇创作可以发布多次，也允许仅发布文件。
     Writing: Entity {
-        #[serde(default)] record: Parent<Record>,
-        title: Option<Text>,
+        #[serde(default)] content: Parent<Content>,
         body: Markdown,
         updated: Option<DateTime>,
-        #[serde(default)] tags: Set<Token>,
     }
 
-    Publication: Entity {
+    // 主帖无父帖，回复只记录直接父帖；根由回复链推导。
+    Post: Entity {
         #[serde(default)] record: Parent<Record>,
-        writing: Option<Link<Writing>>,
-        #[serde(default)] files: List<ResourceEntry>,
+        body: Option<Link<Writing>>,
+        #[serde(default)] attachments: List<Link<Content>>,
+        reply_to: Option<Link<Post>>,
         device: Option<Token>,
         location: Option<Token>,
         reads: Option<UInt>,
@@ -222,33 +230,23 @@ model_fields! {
         #[serde(default)] like_users: List<Link<Identity>>,
     }
 
-    // 回复边放在具体类型，以 Rust 类型保证不会跨类型回复。
-    Comment: Entity {
-        #[serde(default)] message: Parent<Message>,
-        publication: Link<Publication>,
-        reply_to: Option<Link<Comment>>,
-    }
-
     Email: Entity {
-        #[serde(default)] message: Parent<Message>,
+        #[serde(default)] record: Parent<Record>,
         message_id: Option<Token>,
         title: Option<Text>,
+        body: Option<Link<Writing>>,
+        #[serde(default)] attachments: Set<Link<Content>>,
         #[serde(default)] to: List<Link<Identity>>,
         #[serde(default)] cc: List<Link<Identity>>,
         #[serde(default)] bcc: List<Link<Identity>>,
         reply_to: Option<Link<Email>>,
     }
 
-    // 参与者无序，包含所有明确的消息署名。消息有独立来源，按位置分页。
-    Chat: Entity {
-        #[serde(default)] base: Parent<Base>,
-        name: Option<Token>,
-        #[serde(default)] participants: Set<Link<Identity>>,
-        #[serde(default)] messages: List<Link<ChatMessage>>,
-    }
-
     ChatMessage: Entity {
-        #[serde(default)] message: Parent<Message>,
+        #[serde(default)] record: Parent<Record>,
+        contents: List<Link<Content>>,
+        group: Link<Identity>,
+        position: Token,
         is_system: Option<bool>,
         reply_to: Option<Link<ChatMessage>>,
     }
@@ -256,8 +254,8 @@ model_fields! {
 
 impl Object {
     pub fn parse(kind: &str, data: &Value) -> Result<Self> {
-        let mut object = Self::decode(kind, data)?;
-        crate::validation::validate(&mut object, |_| Ok(()))?;
+        let object = Self::decode(kind, data)?;
+        crate::validation::validate(&object, |_| Ok(()))?;
         Ok(object)
     }
 
@@ -269,37 +267,24 @@ impl Object {
             Self::Contact(c) => &c.base,
             Self::File(f) => {
                 emit(&f.blob);
-                &f.resource.record.base
+                &f.content.record.base
             }
             Self::FileCollection(c) => {
                 for entry in &c.entries {
                     emit(&entry.blob);
                 }
-                &c.resource.record.base
+                &c.content.record.base
             }
-            Self::Writing(w) => &w.record.base,
-            Self::Publication(p) => &p.record.base,
-            Self::Comment(c) => &c.message.record.base,
-            Self::Email(e) => &e.message.record.base,
-            Self::Chat(c) => &c.base,
-            Self::ChatMessage(m) => &m.message.record.base,
+            Self::Writing(w) => &w.content.record.base,
+            Self::Post(p) => &p.record.base,
+            Self::Email(e) => &e.record.base,
+            Self::ChatMessage(m) => &m.record.base,
         };
         for source in base.sources.iter() {
             if let Some(original) = &source.original {
                 emit(original);
             }
         }
-    }
-
-    pub fn markdown_mut(&mut self) -> Option<&mut String> {
-        let body = match self {
-            Self::Writing(w) => return Some(&mut w.body.0),
-            Self::Email(e) => &mut e.message.0.body,
-            Self::Comment(c) => &mut c.message.0.body,
-            Self::ChatMessage(m) => &mut m.message.0.body,
-            _ => return None,
-        };
-        body.as_mut().map(|v| &mut v.0)
     }
 
     pub fn to_data(&self) -> Result<Value> {
@@ -309,7 +294,9 @@ impl Object {
         let mut node = &mut data;
         while let Some(def) = MODEL.get(kind) {
             for field in def.fields {
-                if matches!(field.shape, Shape::Set(_)) {
+                if matches!(field.shape, Shape::Set(_) | Shape::Option(Shape::Set(_)))
+                    && !node[field.name].is_null()
+                {
                     node[field.name]
                         .as_array_mut()
                         .context("expected set")?
@@ -335,6 +322,7 @@ pub fn normalize(kind: &str, data: Value) -> Result<Value> {
 // detect repeated source keys before Set deserialization collapses equal values.
 fn check_objects(shape: Shape, data: &Value) -> Result<()> {
     match shape {
+        Shape::Option(inner) if !data.is_null() => check_objects(*inner, data)?,
         Shape::Parent(name) | Shape::Object(name) => {
             let map = data.as_object().context("expected a JSON object")?;
             if name == "Base" {

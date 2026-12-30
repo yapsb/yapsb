@@ -2,46 +2,82 @@
   "version": 3,
   "entities": [
     {
-      "key": "index",
-      "type": "Writing",
-      "sources": [{"name": "demo/stage/maintenance", "id": "review-list"}],
-      "data": {
-        "title": "存疑信息",
-        "body": "## 灯光表\n\n- [第七幕蓝光版](entity:@cue)：是否用于首演待核。[查看原件](file:@cue)\n\n## 排练记录\n\n- [纸月升起](entity:@log)：未注明场次。"
-      }
-    },
-    {
       "key": "cue",
       "type": "File",
-      "sources": [{"name": "demo/stage/files", "id": "blue"}],
+      "sources": [
+        {
+          "name": "demo/stage/files",
+          "id": "blue"
+        }
+      ],
       "data": {
-        "resource": {"title": "第七幕蓝光版.txt"},
-        "blob": "b680ecd15f6fa267734587adf46ee14436ed8fcca2a8f664ccdab52bf5a42b7b.txt"
+        "blob": "b680ecd15f6fa267734587adf46ee14436ed8fcca2a8f664ccdab52bf5a42b7b.txt",
+        "content": {
+          "title": "第七幕蓝光版.txt",
+          "record": {
+            "tags": [
+              "试灯",
+              "待核"
+            ]
+          }
+        }
       }
     },
     {
       "key": "log",
       "type": "Writing",
-      "sources": [{"name": "demo/stage/logs", "id": "moonrise"}],
-      "data": {"title": "纸月升起", "body": "纸月升到幕布中央时，试亮蓝灯。"}
+      "sources": [
+        {
+          "name": "demo/stage/logs",
+          "id": "moonrise"
+        }
+      ],
+      "data": {
+        "body": "纸月升到幕布中央时，试亮蓝灯。",
+        "content": {
+          "title": "纸月升起",
+          "record": {
+            "tags": [
+              "试灯",
+              "待核"
+            ]
+          }
+        }
+      }
     },
     {
       "key": "trash",
-      "type": "FileCollection",
-      "sources": [{"name": "demo/stage/maintenance", "id": "retired-cues"}],
+      "type": "File",
+      "sources": [
+        {
+          "name": "demo/stage/maintenance",
+          "id": "retired-cues"
+        }
+      ],
       "data": {
-        "resource": {"title": "Trash"},
-        "entries": [
-          {
-            "title": "第七幕琥珀光版：试灯后停用，无其他用途",
-            "blob": "39e519ab3fa799a5b97858121da627a875abe2d1edff943cedfb9093c5217dbf.txt"
+        "content": {
+          "title": "第七幕琥珀光版",
+          "record": {
+            "tags": [
+              "试灯",
+              "停用"
+            ]
           }
-        ]
+        },
+        "blob": "39e519ab3fa799a5b97858121da627a875abe2d1edff943cedfb9093c5217dbf.txt"
       }
     }
   ],
   "blobs": [
-    {"sha256": "b680ecd15f6fa267734587adf46ee14436ed8fcca2a8f664ccdab52bf5a42b7b", "size": 10, "path": "blobs/b6/b680ecd15f6fa267734587adf46ee14436ed8fcca2a8f664ccdab52bf5a42b7b.txt"},
-    {"sha256": "39e519ab3fa799a5b97858121da627a875abe2d1edff943cedfb9093c5217dbf", "size": 11, "path": "blobs/39/39e519ab3fa799a5b97858121da627a875abe2d1edff943cedfb9093c5217dbf.txt"}
+    {
+      "sha256": "b680ecd15f6fa267734587adf46ee14436ed8fcca2a8f664ccdab52bf5a42b7b",
+      "size": 10,
+      "path": "blobs/b6/b680ecd15f6fa267734587adf46ee14436ed8fcca2a8f664ccdab52bf5a42b7b.txt"
+    },
+    {
+      "sha256": "39e519ab3fa799a5b97858121da627a875abe2d1edff943cedfb9093c5217dbf",
+      "size": 11,
+      "path": "blobs/39/39e519ab3fa799a5b97858121da627a875abe2d1edff943cedfb9093c5217dbf.txt"
+    }
   ]
 }

@@ -3,25 +3,33 @@
   "blobs": [{"sha256":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad","size":3,"path":"blobs/ba/ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad.txt"}],
   "entities": [
     {"key":"mail","type":"Email","sources":[{"name":"demo/stage/mail","id":"101"}],"data":{
-      "message":{"record":{"created":"2024-01-01T00:00Z","creator":"@crew"},"body":"道具按幕次编码。","files":[{"resource":"@props","title":"道具单.txt"},{"resource":"@scenes","title":null},{"resource":"@props","title":"道具代码（副本）.txt"}]},
+      "record":{"created":"2024-01-01T00:00Z","creator":"@crew"},
+      "body":"@mail-body","attachments":["@props","@scenes","@props"],
       "title":"","to":["@crew","@crew"],"message_id":"<rehearsal@example.invalid>"}},
     {"key":"crew","type":"Identity","sources":[{"name":"demo/stage/roles","id":"props"}],"data":{
       "name":"道具组","namespace":"email","value":"props@example.invalid"}},
     {"key":"props","type":"File","sources":[{"name":"demo/stage/files","id":"props","path":"道具/代码.txt","original":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad.txt"}],"data":{
-      "resource":{"title":"道具代码.txt","tags":["排练","排练"],"record":{"subjects":[]}},
+      "content":{"title":"道具代码.txt","record":{"subjects":[],"tags":["排练","排练"]}},
       "blob":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad.txt"}},
     {"key":"scenes","type":"FileCollection","sources":[{"name":"demo/stage/scenes","id":"props"}],"data":{
       "entries":[{"title":"第一幕道具代码","blob":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad.txt"}]}},
-    {"key":"post","type":"Publication","sources":[{"name":"demo/stage/posts","id":"1"}],"data":{
-      "writing":"@text","files":[{"resource":"@scenes"}],"likes":1,"like_users":["@crew"]}},
+    {"key":"post","type":"Post","sources":[{"name":"demo/stage/posts","id":"1"}],"data":{
+      "body":"@text","attachments":["@scenes"],"likes":1,"like_users":["@crew"]}},
     {"key":"text","type":"Writing","sources":[{"name":"demo/stage/notes","id":"props"}],"data":{
-      "body":"开幕前检查[道具代码](file:@props)。","updated":"2024-01"}},
-    {"key":"comment","type":"Comment","sources":[{"name":"demo/stage/comments","id":"1"}],"data":{
-      "publication":"@post","message":{"body":"第一幕的纸月已经挂好。"}}},
+      "body":"开幕前检查[道具代码](blob:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad.txt)。","updated":"2024-01"}},
+    {"key":"comment","type":"Post","sources":[{"name":"demo/stage/comments","id":"1"}],"data":{
+      "body":"@comment-body","reply_to":"@post"}},
     {"key":"msg","type":"ChatMessage","sources":[{"name":"demo/stage/chat/props/message","id":"41"}],"data":{
-      "is_system":false,"message":{"body":" ","record":{"created":"2024-01-01T00:00:00Z","creator":"@crew"}}}},
-    {"key":"chat","type":"Chat","sources":[{"name":"demo/stage/chat","id":"props"}],"data":{
-      "name":"纸月剧场道具组","participants":["@crew","@crew"],
-      "messages":{"positioned":[{"position":"1704067200000000","value":"@msg"}]}}}
+      "group":"@chat","position":"09225076104054775808",
+      "is_system":false,"record":{"created":"2024-01-01T00:00:00Z","creator":"@crew"},
+      "contents":["@msg-body","@props","@msg-body"]}},
+    {"key":"chat","type":"Identity","sources":[{"name":"demo/stage/chat","id":"props"}],"data":{
+      "name":"纸月剧场道具组","members":[{"identity":"@crew"},{"identity":"@crew"}]}},
+    {"key":"mail-body","type":"Writing","sources":[{"name":"demo/stage/mail/body","id":"101"}],"data":{
+      "body":"道具按幕次编码。"}},
+    {"key":"comment-body","type":"Writing","sources":[{"name":"demo/stage/comments/body","id":"1"}],"data":{
+      "body":"第一幕的纸月已经挂好。"}},
+    {"key":"msg-body","type":"Writing","sources":[{"name":"demo/stage/chat/props/body","id":"41"}],"data":{
+      "body":"请提前半小时试灯。"}}
   ]
 }

@@ -1,5 +1,5 @@
 //! Write-side policy for a complete, already bound collection. No I/O.
-use crate::domain::{parent, Message, Object};
+use crate::domain::{parent, Object};
 use crate::markdown::{self, Occurrence, Target};
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::Value;
@@ -9,7 +9,7 @@ use stuffbase::schema::{Address, Leaf};
 
 /// Only Markdown occurrences, in traversal order, including repeated uses.
 pub(crate) fn validate(
-    item: &mut Object,
+    item: &Object,
     mut inspect: impl FnMut(Leaf<'_>) -> Result<()>,
 ) -> Result<Vec<Occurrence>> {
     match item {
@@ -19,8 +19,8 @@ pub(crate) fn validate(
                 "Identity.namespace and Identity.value must be supplied together"
             );
             ensure!(
-                i.name.is_some() || i.namespace.is_some(),
-                "Identity requires a name or account"
+                i.members.is_some() || i.name.is_some() || i.namespace.is_some(),
+                "atomic Identity requires a name or account"
             );
         }
         Object::Contact(c) => {
@@ -41,13 +41,15 @@ pub(crate) fn validate(
             }
         }
         Object::Writing(w) => ensure!(!w.body.0.trim().is_empty(), "Writing.body cannot be blank"),
-        Object::Publication(p) => ensure!(
-            p.writing.is_some() || !p.files.is_empty(),
-            "Publication requires writing or files"
+        Object::Post(p) => ensure!(
+            p.body.is_some() || !p.attachments.is_empty(),
+            "Post requires body or attachments"
         ),
-        Object::Comment(c) => require_content(&c.message)?,
-        Object::ChatMessage(m) => require_content(&m.message)?,
-        Object::File(_) | Object::Email(_) | Object::Chat(_) => {}
+        Object::ChatMessage(m) => {
+            ensure!(!m.contents.is_empty(), "ChatMessage requires contents");
+            crate::domain::decode_position(m.position.as_str())?;
+        }
+        Object::File(_) | Object::Email(_) => {}
     }
 
     let mut result = Ok(());
@@ -64,32 +66,24 @@ pub(crate) fn validate(
         }
     });
     result?;
-    match item.markdown_mut() {
-        Some(md) => markdown::links(md),
-        None => Ok(Vec::new()),
+    match item {
+        Object::Writing(w) => markdown::links(&w.body.0),
+        _ => Ok(Vec::new()),
     }
-}
-
-fn require_content(m: &Message) -> Result<()> {
-    ensure!(
-        m.body.is_some() || !m.files.is_empty(),
-        "message requires body or files"
-    );
-    Ok(())
 }
 
 type Items = BTreeMap<i64, Value>;
 
 /// Compare references on the object being edited, not on unrelated owners.
 pub fn object_digests(kind: &str, data: &Value) -> Result<BTreeSet<String>> {
-    let mut item = Object::decode(kind, data)?;
+    let item = Object::decode(kind, data)?;
     let mut keys = BTreeSet::new();
-    let occurrences = validate(&mut item, |_| Ok(()))?;
+    let occurrences = validate(&item, |_| Ok(()))?;
     item.visit_blobs(|id| {
         keys.insert(id.as_str().to_owned());
     });
-    for link in occurrences {
-        if let Target::Blob(id) = link.target {
+    for occurrence in occurrences {
+        if let Target::Blob(id) = occurrence.target {
             keys.insert(id.as_str().to_owned());
         }
     }
@@ -110,12 +104,42 @@ fn check_link(items: &Items, id: u128, target: &str) -> Result<()> {
     Ok(())
 }
 
+// Iterative topological check. Targets outside this graph (e.g. atomic
+// members) are terminal; link existence and types have already been checked.
+fn check_acyclic(edges: &BTreeMap<u128, BTreeSet<u128>>, relation: &str) -> Result<()> {
+    let mut incoming: BTreeMap<_, usize> = edges.keys().map(|&id| (id, 0)).collect();
+    for targets in edges.values() {
+        for target in targets {
+            if let Some(count) = incoming.get_mut(target) {
+                *count += 1;
+            }
+        }
+    }
+    let mut ready: Vec<_> = incoming
+        .iter()
+        .filter_map(|(&id, &n)| (n == 0).then_some(id))
+        .collect();
+    while let Some(id) = ready.pop() {
+        for target in &edges[&id] {
+            if let Some(count) = incoming.get_mut(target) {
+                *count -= 1;
+                if *count == 0 {
+                    ready.push(*target);
+                }
+            }
+        }
+    }
+    ensure!(incoming.values().all(|&n| n == 0), "cyclic {relation}");
+    Ok(())
+}
+
 /// Validate a final snapshot and return the complete keys required from the blob store.
 /// Typed links and Markdown destinations must all be bound at this point.
 pub fn validate_all(items: &BTreeMap<i64, Value>) -> Result<BTreeSet<String>> {
     let mut keys = BTreeSet::new();
-    let mut owners = BTreeMap::new();
-    let mut participants = BTreeSet::new();
+    let mut groups = BTreeMap::new();
+    let mut replies = BTreeMap::new();
+    let mut positions = BTreeSet::new();
     let mut messages = Vec::new();
     let mut has_self = false;
     let mut sources = BTreeSet::new();
@@ -126,8 +150,8 @@ pub fn validate_all(items: &BTreeMap<i64, Value>) -> Result<BTreeSet<String>> {
         );
         let kind = row["type"].as_str().context("missing entity type")?;
         let data = &row["data"];
-        let mut item = Object::decode(kind, data).with_context(|| format!("{kind} #{id}"))?;
-        let links = validate(&mut item, |leaf| match leaf {
+        let item = Object::decode(kind, data).with_context(|| format!("{kind} #{id}"))?;
+        let links = validate(&item, |leaf| match leaf {
             Leaf::Link(target, to) => check_link(items, to, target),
             Leaf::LocalLink(..) => bail!("unresolved link"),
             _ => Ok(()),
@@ -161,47 +185,51 @@ pub fn validate_all(items: &BTreeMap<i64, Value>) -> Result<BTreeSet<String>> {
                 ensure!(!has_self, "multiple self contacts");
                 has_self = true;
             }
-            Object::Chat(c) => {
-                for p in c.participants.iter() {
-                    participants.insert((id, p.id().context("unbound participant")?));
-                }
-                for link in &c.messages {
-                    let message = link.id().context("unbound message")?;
-                    ensure!(
-                        owners.insert(message, id).is_none(),
-                        "ChatMessage #{message} has multiple positions"
-                    );
+            Object::Identity(i) => {
+                if let Some(members) = i.members {
+                    let mut ids = BTreeSet::new();
+                    for member in members.iter() {
+                        let target = member.identity.id().context("unbound member")?;
+                        ensure!(target != id, "Identity #{id} cannot contain itself");
+                        ids.insert(target);
+                    }
+                    groups.insert(id, ids);
                 }
             }
             Object::ChatMessage(m) => {
-                let creator = m.message.record.creator.as_ref().and_then(|v| v.id());
-                messages.push((id, creator, m.reply_to.and_then(|v| v.id())));
-            }
-            Object::Comment(c) => {
-                if let Some(to) = c.reply_to.and_then(|v| v.id()) {
+                let group = m.group.id().context("unbound group")?;
+                ensure!(
+                    positions.insert((group, m.position.as_str().to_owned())),
+                    "occupied message position in group #{group}"
+                );
+                let creator = m.record.creator.as_ref().and_then(|v| v.id());
+                messages.push((id, group, creator));
+                if let Some(to) = m.reply_to.and_then(|v| v.id()) {
                     ensure!(
-                        items[&(to as i64)]["data"]["publication"] == data["publication"],
-                        "Comment #{id} replies across publications"
+                        items[&(to as i64)]["data"]["group"] == data["group"],
+                        "ChatMessage #{id} replies across groups"
                     );
+                }
+            }
+            Object::Post(p) => {
+                if let Some(to) = p.reply_to.and_then(|link| link.id()) {
+                    ensure!(to != id, "Post #{id} cannot reply to itself");
+                    replies.insert(id, BTreeSet::from([to]));
                 }
             }
             _ => (),
         }
     }
-    for (id, creator, reply) in messages {
-        let chat = owners
-            .get(&id)
-            .with_context(|| format!("ChatMessage #{id} has no Chat"))?;
+    check_acyclic(&groups, "Identity membership")?;
+    check_acyclic(&replies, "Post.reply_to")?;
+    for (id, group, creator) in messages {
+        let members = groups
+            .get(&group)
+            .with_context(|| format!("ChatMessage #{id} requires a group Identity"))?;
         if let Some(author) = creator {
             ensure!(
-                participants.contains(&(*chat, author)),
-                "ChatMessage #{id} creator is not a participant of Chat #{chat}"
-            );
-        }
-        if let Some(to) = reply {
-            ensure!(
-                owners.get(&to) == Some(chat),
-                "ChatMessage #{id} replies across chats"
+                members.contains(&author),
+                "ChatMessage #{id} creator is not a member of group #{group}"
             );
         }
     }
@@ -211,7 +239,6 @@ pub fn validate_all(items: &BTreeMap<i64, Value>) -> Result<BTreeSet<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::markdown::Target;
 
     #[test]
     fn date_precision_and_ranges() {
@@ -253,9 +280,9 @@ mod tests {
         let blobs: Vec<_> = markdown::links(&s)
             .unwrap()
             .into_iter()
-            .map(|x| match x.target {
-                Target::Blob(h) => h.as_str().to_owned(),
-                _ => panic!(),
+            .map(|link| match link.target {
+                Target::Blob(id) => id.as_str().to_owned(),
+                _ => panic!("expected a blob"),
             })
             .collect();
         assert_eq!(blobs, [a.clone(), b, a]);

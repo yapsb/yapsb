@@ -1,0 +1,100 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { assemble } from './assemble.mjs';
+import { readOriginal } from './gateway.js';
+import { originalReader, reference } from './original.js';
+
+const key = 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad.txt';
+const id = '9223372036854775807';
+const options = { id, signal:new AbortController().signal, maxBytes:3 };
+const binary = { 'Content-Type':'application/octet-stream' };
+const fail = message => { throw Error(message); };
+
+test('assembly cannot mix the demo binding with the gateway',()=>{
+  assert.throws(()=>assemble(undefined,{demo:true,gateway:true}),/不能同时/);
+});
+
+test('preview POST only sends the exact owner, key and limit; the reader still verifies SHA-256',async t=>{
+  const fetch = t.mock.method(globalThis,'fetch',async()=>new Response('abc',{ headers:binary }));
+  const read = originalReader(readOriginal);
+  const ref = reference(key,id,'not sent','-5');
+  assert.deepEqual(await read(ref,{...options,fail}),Uint8Array.of(97,98,99));
+  const [url,request] = fetch.mock.calls[0].arguments;
+  assert.equal(url,'/preview');
+  assert.equal(request.method,'POST');
+  assert.equal(request.cache,'no-store');
+  assert.equal(request.mode,'same-origin');
+  assert.equal(request.credentials,'same-origin');
+  assert.equal(request.redirect,'error');
+  assert.equal(request.referrerPolicy,'origin');
+  assert.ok(request.signal instanceof AbortSignal);
+  assert.deepEqual(request.headers,{'Content-Type':'application/json','X-Stuffbase-Action':'preview'});
+  assert.deepEqual(JSON.parse(request.body),{id,key,maxBytes:3});
+  fetch.mock.mockImplementation(async()=>new Response('bad',{headers:binary}));
+  await assert.rejects(read(ref,{...options,fail}),/SHA-256/);
+});
+
+test('invalid or ambiguous identifiers and bounds do not start a request',async t=>{
+  const fetch = t.mock.method(globalThis,'fetch',()=>assert.fail('unexpected request'));
+  assert.equal(reference(key,123).id,'123');
+  for (const id of [undefined,null,1,Number.MAX_SAFE_INTEGER+1,'0','01','-1','1.5','1e3','+1',' 1','9223372036854775808'])
+    await assert.rejects(readOriginal(key,{...options,id}));
+  for (const maxBytes of [0,-1,1.5,NaN,Infinity,'3',32*1024*1024+1])
+    await assert.rejects(readOriginal(key,{...options,maxBytes}));
+  for (const bad of [null,key.slice(0,64),`../${key}`,key.toUpperCase()])
+    await assert.rejects(readOriginal(bad,options));
+  await assert.rejects(readOriginal(key,{...options,signal:AbortSignal.abort()}),{name:'AbortError'});
+  assert.equal(fetch.mock.callCount(),0);
+});
+
+test('denials clear access, and server and network errors are never reflected',async t=>{
+  const fetch = t.mock.method(globalThis,'fetch',()=>{throw Error('sensitive');});
+  const deny = t.mock.fn();
+  const check = () => assert.rejects(readOriginal(key,{...options,deny}),{message:'无法读取原件。'});
+  await check();
+  for (const status of [401,403,404,500,206]) {
+    fetch.mock.mockImplementation(async()=>new Response('sensitive',{status,headers:binary}));
+    await check();
+  }
+  assert.equal(deny.mock.callCount(),2);
+});
+
+test('reject wrong media type, missing body and dishonest or oversized lengths',async t=>{
+  const fetch = t.mock.method(globalThis,'fetch');
+  for (const headers of [{},{'Content-Type':'text/html'},{'Content-Type':'application/octet-stream-evil'},
+      ...['4','3.5','2','-1'].map(length=>({...binary,'Content-Length':length}))]) {
+    fetch.mock.mockImplementation(async()=>new Response('abc',{headers}));
+    await assert.rejects(readOriginal(key,options));
+  }
+  fetch.mock.mockImplementation(async()=>new Response(null,{headers:binary}));
+  await assert.rejects(readOriginal(key,options));
+});
+
+test('stop an unbounded stream at the first chunk crossing the byte ceiling',async t=>{
+  let pulls = 0, cancelled = false;
+  const body = new ReadableStream({
+    pull(controller) { pulls++; controller.enqueue(Uint8Array.of(1,2)); },
+    cancel() { cancelled = true; },
+  },{highWaterMark:0});
+  t.mock.method(globalThis,'fetch',async()=>new Response(body,{headers:binary}));
+  await assert.rejects(readOriginal(key,options));
+  assert.equal(pulls,2);
+  assert.equal(cancelled,true);
+});
+
+test('user cancellation and the total timeout both stop an in-flight body',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  t.mock.method(globalThis,'fetch',async(_,{signal})=>new Response(new ReadableStream({
+    start(controller) { signal.addEventListener('abort',()=>controller.error(signal.reason),{once:true}); },
+  }),{headers:binary}));
+  const caller = new AbortController();
+  const pending = readOriginal(key,{...options,signal:caller.signal});
+  await Promise.resolve();
+  caller.abort();
+  await assert.rejects(pending,{name:'AbortError'});
+  const timed = readOriginal(key,options);
+  await Promise.resolve();
+  t.mock.timers.tick(30000);
+  await assert.rejects(timed,{message:'无法读取原件。'});
+  assert.equal(options.signal.aborted,false);
+});

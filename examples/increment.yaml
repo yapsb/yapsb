@@ -2,21 +2,18 @@ version: 3
 entities:
   - key: session
     sources: [{name: demo/stage/chat, id: props}]
-    type: Chat
+    type: Identity
     data:
       name: 纸月剧场道具组
-      participants: ['@crew']
-      messages:
-        positioned:
-          - position: '1704067200000001'
-            value: '@new-message'
+      members: [{identity: '@crew'}]
   - key: new-message
     sources: [{name: demo/stage/chat/props/message, id: '42'}]
     type: ChatMessage
     data:
-      message:
-        record: {created: '2024-01-01T00:00:00Z', creator: '@crew'}
-        body: 第二幕改用纸船。
+      group: '@session'
+      position: '09225076104054775809'
+      record: {created: '2024-01-01T00:00:00Z', creator: '@crew'}
+      contents: ['@new-body']
   - key: crew
     sources: [{name: demo/stage/roles, id: props}]
     type: Identity
@@ -24,3 +21,8 @@ entities:
       name: 道具组
       namespace: email
       value: props@example.invalid
+  - key: new-body
+    sources: [{name: demo/stage/chat/props/body, id: '42'}]
+    type: Writing
+    data:
+      body: 第二幕改用纸船。

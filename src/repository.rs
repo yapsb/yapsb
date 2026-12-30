@@ -176,7 +176,12 @@ fn require_idle(root: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn push(root: &Path, cfg: &Config, single_writer: bool) -> Result<Value> {
+pub fn push(
+    root: &Path,
+    cfg: &Config,
+    single_writer: bool,
+    upgrade_with: Option<&Path>,
+) -> Result<Value> {
     require_idle(root)?;
     for name in ["library-id", "legacy-keys.jsonl"] {
         ensure!(
@@ -190,6 +195,12 @@ pub fn push(root: &Path, cfg: &Config, single_writer: bool) -> Result<Value> {
     );
     let local = fingerprint(root)?.context("no working database; pull first")?;
     let base = baseline(root, cfg)?;
+    if upgrade_with.is_some() {
+        ensure!(
+            single_writer && base.as_ref().is_some_and(|b| b.local_sha256 != local),
+            "upgrade requires a changed workspace, a tracked predecessor and exclusive access"
+        );
+    }
     let store = cfg.store(root)?;
     let _lock = store.snapshot_lock(root)?;
     let tmp = tempfile::tempdir_in(root)?;
@@ -203,10 +214,14 @@ pub fn push(root: &Path, cfg: &Config, single_writer: bool) -> Result<Value> {
     let db = SB::open_readonly(&src, &MODEL)?;
     db.verify()?;
     store.verify_storage(&verify_domain(&db)?)?;
-    if remote.is_some() {
+    if let Some(sha) = &remote {
         // Even a matching baseline must not authorize overwriting an
         // unreadable snapshot or a snapshot carrying another library ID.
-        sync::decode(&prev, &cfg.library_id, &tmp.path().join("previous.sb"))?;
+        if let Some(cli) = upgrade_with {
+            sync::verify_predecessor(cli, &prev, &cfg.library_id, sha)?;
+        } else {
+            sync::decode(&prev, &cfg.library_id, &tmp.path().join("previous.sb"))?;
+        }
     }
     if let Some(b) = &base {
         if local == b.local_sha256 {

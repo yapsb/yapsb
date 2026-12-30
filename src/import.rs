@@ -15,7 +15,7 @@ use std::{
     fmt,
 };
 use stuffbase::{
-    schema::{Address, List, Token},
+    schema::{Address, Token},
     Database as SB, Writer,
 };
 
@@ -336,7 +336,10 @@ impl Targets<'_> {
             }
         }
         if !edits.is_empty() {
-            markdown::rewrite(object.markdown_mut().context("missing body")?, edits)?;
+            let Object::Writing(w) = object else {
+                anyhow::bail!("only Writing can contain Markdown");
+            };
+            markdown::rewrite(&mut w.body.0, edits)?;
         }
         Ok(())
     }
@@ -350,27 +353,17 @@ fn merge(mut item: Candidate, rows: &mut Rows) -> Result<(Binding, bool)> {
         let old = &mut row["data"];
         sources = std::mem::take(domain::sources_mut(kind, old)?);
         let mut prior = Object::decode(kind, old)?;
-        if let (Object::Chat(before), Object::Chat(delta)) = (&mut prior, &mut item.object) {
-            // Compare everything except the two explicitly additive fields.
-            let history = std::mem::take(&mut before.messages);
-            let submitted = std::mem::take(&mut delta.messages);
-            let members = std::mem::take(&mut before.participants);
-            let additions = std::mem::take(&mut delta.participants);
-            ensure!(before == delta, "existing content differs at #{id}");
-            let mut messages: BTreeMap<_, _> = history.positioned().collect();
-            for (p, message) in submitted.positioned() {
-                ensure!(
-                    messages.insert(p, message).is_none_or(|m| m == message),
-                    "Chat #{id}: occupied position {p}"
-                );
+        if let (Object::Identity(before), Object::Identity(delta)) = (&mut prior, &mut item.object)
+        {
+            // Only two explicit member sets merge. Never coerce null into an
+            // empty group (or the reverse), and compare all other evidence.
+            if let (Some(history), Some(extra)) = (&before.members, &delta.members) {
+                let union = history.iter().chain(extra.iter()).cloned().collect();
+                before.members = Some(union);
+                delta.members = before.members.clone();
             }
-            delta.messages =
-                List::from_positioned(messages.into_iter().map(|(p, m)| (p, m.clone())))
-                    .map_err(anyhow::Error::msg)?;
-            delta.participants = members.iter().chain(additions.iter()).cloned().collect();
-        } else {
-            ensure!(prior == item.object, "existing content differs at #{id}");
         }
+        ensure!(prior == item.object, "existing content differs at #{id}");
         *domain::sources_mut(kind, old)? = sources.clone();
     }
     sources.extend(item.additions);

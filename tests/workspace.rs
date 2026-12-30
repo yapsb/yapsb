@@ -129,6 +129,225 @@ impl Workspace {
 }
 
 #[test]
+fn offline_help_needs_neither_home_nor_workspace() {
+    let home = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_yapsb"))
+            .env_clear()
+            .current_dir(home.path())
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let read = |args: &[&str]| {
+        let out = run(args);
+        assert!(
+            out.status.success() && out.stderr.is_empty(),
+            "{args:?}: {out:?}"
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    assert_eq!(read(&["help"]), read(&["--help"]));
+    assert_eq!(read(&["help", "import"]), read(&["import", "--help"]));
+    let listing = read(&["help", "guide"]);
+    let mut topics = listing
+        .lines()
+        .filter_map(|line| line.strip_prefix("  ")?.split_whitespace().next())
+        .collect::<Vec<_>>();
+    let docs = Path::new(env!("CARGO_MANIFEST_DIR")).join("docs");
+    let mut files = Vec::new();
+    for entry in fs::read_dir(docs).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_some_and(|ext| ext == "md") {
+            let name = path.file_stem().unwrap().to_str().unwrap();
+            assert_eq!(
+                read(&["help", "guide", name]),
+                fs::read_to_string(&path).unwrap(),
+                "{name}"
+            );
+            files.push(name.to_owned());
+        }
+    }
+    topics.sort_unstable();
+    files.sort_unstable();
+    assert_eq!(topics, files);
+    assert!(read(&["help", "model"]).contains("Identity"));
+    let writing = read(&["-C", "absent", "help", "model", "Writing"]);
+    for name in [
+        "## Writing",
+        "## Content",
+        "## Record",
+        "## Base",
+        "`subjects`",
+    ] {
+        assert!(writing.contains(name));
+    }
+    let creator = read(&["help", "model", "Writing.creator"]);
+    assert!(
+        creator.contains("Record.creator") && creator.contains("Writing.content.record.creator")
+    );
+    assert_eq!(
+        creator,
+        read(&["help", "model", "Writing.content.record.creator"])
+    );
+    assert!(read(&[
+        "help",
+        "model",
+        "Writing.content.record.base.sources[].original"
+    ])
+    .contains("Source.original"));
+    for args in [
+        &["help", "unknown"][..],
+        &["help", "import", "extra"],
+        &["help", "guide", "unknown"],
+        &["help", "model", "Unknown"],
+        &["help", "model", "Writing.original"],
+    ] {
+        let out = run(args);
+        assert_eq!(out.status.code(), Some(2));
+        assert!(
+            out.stdout.is_empty() && String::from_utf8_lossy(&out.stderr).contains("yapsb help")
+        );
+    }
+    assert_eq!(home.path().read_dir().unwrap().count(), 0);
+}
+
+fn example<'a>(guide: &'a str, fence: &str) -> &'a str {
+    guide
+        .split_once(fence)
+        .unwrap()
+        .1
+        .split_once("\n```")
+        .unwrap()
+        .0
+}
+
+#[test]
+fn tag_guide_finds_independent_works_and_resources_without_an_index() {
+    let home = tempfile::tempdir().unwrap();
+    let w = Workspace(home.path().join("library"));
+    w.ok(&["init"]);
+    let activity = "网页解密游戏";
+    let blob = w.input(&["put", "-", "--ext", "txt"], "海报");
+    let file = json!({"type":"File","data":{"content":{"title":"比赛海报","record":{"tags":[activity,"大学","软件协会","平面设计"],"created":"2024-03"}},"blob":blob}});
+    w.input(&["local", "-"], &file.to_string());
+    for (title, tags, date) in [
+        ("赛后手记", vec![activity, "大学", "软件协会"], "2024-04"),
+        ("比赛策划书", vec![activity, "大学", "软件协会"], "2024-02"),
+        ("招新", vec!["大学", "软件协会"], "2024-01"),
+        ("其他阶段", vec![activity, "软件协会"], "2023"),
+        ("其他组织", vec![activity, "大学"], "2022"),
+    ] {
+        let work = json!({"type":"Writing","data":{"content":{"title":title,"record":{"tags":tags,"created":date}},"body":"合成示例"}});
+        w.input(&["local", "-"], &work.to_string());
+    }
+    let mut titles = Vec::new();
+    for block in include_str!("../docs/tags.md").split("```json\n").skip(1) {
+        let result = w.input(&["query", "-"], block.split_once("\n```").unwrap().0);
+        for item in result["items"].as_array().unwrap() {
+            titles.push(item["data"]["标题"].as_str().unwrap().to_owned());
+        }
+    }
+    assert_eq!(titles, ["比赛策划书", "赛后手记", "比赛海报"]);
+}
+
+#[test]
+fn import_guide_replays_the_initial_package_and_backfill() {
+    let home = tempfile::tempdir().unwrap();
+    let w = Workspace(home.path().join("library"));
+    w.ok(&["init"]);
+    let guide = include_str!("../docs/import.md");
+    for (format, package, created, existing) in [
+        ("json", example(guide, "```json\n"), 4, 0),
+        ("yaml", example(guide, "```yaml\n"), 2, 1),
+    ] {
+        let args = ["import", "-", "--format", format];
+        let preview = w.input(&["import", "-", "--format", format, "--dry-run"], package);
+        assert_eq!(preview["dry_run"], true);
+        assert_eq!(preview["created"], created);
+        let result = w.input(&args, package);
+        assert_eq!(result["created"], created);
+        assert_eq!(result["existing"], existing);
+        let replay = w.input(&args, package);
+        assert_eq!(replay["created"], 0);
+        assert_eq!(replay["existing"], created + existing);
+    }
+    w.ok(&["verify"]);
+}
+
+#[test]
+fn practice_example_imports_and_replays_in_an_empty_library() {
+    let home = tempfile::tempdir().unwrap();
+    let w = Workspace(home.path().join("library"));
+    let manual = w.command(&["help", "practices"]).output().unwrap();
+    let text = String::from_utf8(manual.stdout).unwrap();
+    assert_eq!(text, include_str!("../docs/practices.md"));
+    let package = example(&text, "```json\n");
+    w.ok(&["init"]);
+    let preview = w.input(&["import", "-", "--dry-run"], package);
+    assert_eq!(preview["dry_run"], true);
+    assert_eq!(preview["created"], 6);
+    assert_eq!(w.input(&["import", "-"], package)["created"], 6);
+    let replay = w.input(&["import", "-"], package);
+    assert_eq!(replay["created"], 0);
+    assert_eq!(replay["existing"], 6);
+    w.ok(&["verify"]);
+}
+
+#[test]
+fn thread_from_a_nested_reply_has_the_same_tree_as_the_root() {
+    let home = tempfile::tempdir().unwrap();
+    let w = Workspace(home.path().join("library"));
+    w.ok(&["init"]);
+    let make = |key: &str, kind: &str, data: Value| json!({"key":key,"type":kind,"sources":[{"name":"test","id":key}],"data":data});
+    let package = json!({"version":3,"entities":[
+        make("leaf","Post",json!({"body":"@text","reply_to":"@child"})),
+        make("text","Writing",json!({"body":"[来源](entity:@root)"})),
+        make("root","Post",json!({"body":"@text"})),
+        make("child","Post",json!({"body":"@text","reply_to":"@root"})),
+        make("sibling","Post",json!({"body":"@text","reply_to":"@root"})),
+        make("other","Post",json!({"body":"@text"}))
+    ]});
+    assert_eq!(
+        w.input(&["import", "-"], &package.to_string())["created"],
+        6
+    );
+    let expected = json!({"root":3,"posts":[
+        {"id":3,"reply_to":null,"depth":0},
+        {"id":4,"reply_to":3,"depth":1},
+        {"id":5,"reply_to":3,"depth":1},
+        {"id":1,"reply_to":4,"depth":2}
+    ]});
+    for id in ["1", "3", "4", "5"] {
+        assert_eq!(w.ok(&["thread", id]), expected);
+    }
+    assert_eq!(w.ok(&["thread", "6"])["posts"].as_array().unwrap().len(), 1);
+    w.reject(&["thread", "2"]);
+    w.reject(&["thread", "999"]);
+}
+
+#[test]
+fn upgrade_requires_a_tracked_change_and_a_matching_previous_cli() {
+    let home = tempfile::tempdir().unwrap();
+    let w = Workspace(home.path().join("stage"));
+    let exe = env!("CARGO_BIN_EXE_yapsb");
+    let upgrade = ["push", "--single-writer", "--upgrade-with", exe];
+    w.ok(&["init"]);
+    w.reject(&upgrade);
+    w.ok(&["push"]);
+    w.reject(&upgrade);
+    w.add("changed");
+    let snapshot = w.0.join("repo/library.sb.zst");
+    let previous = fs::read(&snapshot).unwrap();
+    w.reject(&upgrade);
+    assert_eq!(fs::read(snapshot).unwrap(), previous);
+    assert!(!w.0.join(".yapsb-push-pending.json").exists());
+    w.state("local_changed");
+    w.ok(&["push"]);
+    w.state("clean");
+}
+
+#[test]
 fn default_home_and_explicit_workspace_are_independent() {
     let home = tempfile::tempdir().unwrap();
     let default = Workspace(home.path().join(".yapsb"));

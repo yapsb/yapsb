@@ -57,6 +57,28 @@ test('preview POST only sends the exact owner, key and limit; the reader still v
   await assert.rejects(read(ref,{...options,fail}),/SHA-256/);
 });
 
+test('read chunked thumbnails and originals in browsers without stream async iteration',async t=>{
+  const jpeg = Uint8Array.of(255,216,255,1,255,217);
+  const streams = [];
+  t.mock.method(globalThis,'fetch',async(_,{body})=>{
+    const thumb = JSON.parse(body).variant === 'thumbnail';
+    const bytes = thumb ? jpeg : Uint8Array.of(97,98,99);
+    const stream = new ReadableStream({start(controller) {
+      controller.enqueue(bytes.subarray(0,1));
+      controller.enqueue(bytes.subarray(1));
+      controller.close();
+    }});
+    Object.defineProperty(stream,Symbol.asyncIterator,{value:undefined});
+    streams.push(stream);
+    return new Response(stream,{headers:thumb ? {'Content-Type':'image/jpeg'} : binary});
+  });
+  const blob = await readThumbnail({id,key:key.replace('.txt','.png')},options);
+  assert.deepEqual(new Uint8Array(await blob.arrayBuffer()),jpeg);
+  const read = originalReader(readOriginal);
+  assert.deepEqual(await read(reference(key,id),{...options,fail}),Uint8Array.of(97,98,99));
+  assert.deepEqual(streams.map(stream=>stream.locked),[false,false]);
+});
+
 test('invalid or ambiguous identifiers and bounds do not start a request',async t=>{
   const fetch = t.mock.method(globalThis,'fetch',()=>assert.fail('unexpected request'));
   assert.equal(reference(key,123).id,'123');

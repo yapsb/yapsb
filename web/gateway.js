@@ -37,13 +37,23 @@ async function fetchPreview(body,mime,{signal,deny}) {
     // Bound the decoded stream even if Content-Length is missing or inaccurate.
     const bytes = new Uint8Array(length === null ? maxBytes : Number(length));
     let size = 0;
-    for await (const chunk of response.body) {
-      request.throwIfAborted();
-      if (chunk.byteLength > bytes.length - size) throw Error();
-      bytes.set(chunk,size);
-      size += chunk.byteLength;
+    // WebKit can expose a response stream without an async iterator.
+    const reader = response.body.getReader();
+    try {
+      for (;;) {
+        const {done,value:chunk} = await reader.read();
+        request.throwIfAborted();
+        if (done) break;
+        if (chunk.byteLength > bytes.length - size) throw Error();
+        bytes.set(chunk,size);
+        size += chunk.byteLength;
+      }
+    } catch (error) {
+      reader.cancel().catch(()=>{});
+      throw error;
+    } finally {
+      reader.releaseLock();
     }
-    request.throwIfAborted();
     if (length !== null && size !== bytes.length) throw Error();
     if (mime === 'image/jpeg' && (size < 5 || bytes[0] !== 255 || bytes[1] !== 216 || bytes[2] !== 255 ||
         bytes[size-2] !== 255 || bytes[size-1] !== 217)) throw Error();

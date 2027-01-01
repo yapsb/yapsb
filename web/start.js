@@ -25,11 +25,11 @@ const icons = {
   Email:'M3 5h18v14H3zM3 6l9 7 9-7',
 };
 
-export function mount({ readOriginal, extraViewers = [], thumbnail } = {}) {
+export function mount({ readOriginal, extraViewers = [], thumbnail, nativeMedia } = {}) {
   const viewers = [textViewer,imageViewer,audioViewer,videoViewer,...extraViewers];
   return createExplorer({ brand:'YapSB', icons, thumbnail,
     renderers:createRenderers({ thumbnails:!!thumbnail }),
-    preview:createPreview({ read:originalReader(readOriginal), viewers }),
+    preview:createPreview({ read:originalReader(readOriginal), viewers, nativeMedia }),
     views:createViews({ fields:{ 'Source.original':{ render:sourceOriginal } } }),
     names:{ Base:'全部资料', Record:'记录', Post:'帖子', Contact:'联系人', Email:'邮件',
       ChatMessage:'消息', Identity:'身份', Writing:'文章', File:'文件', FileCollection:'文件集合', Content:'内容' },

@@ -2,9 +2,15 @@
 
 这是 Stuffbase Web 的可选宿主入口，不自动覆盖默认站点。它使用原版浏览器模块、标准 `model/query/get` 和可选 `saved`，不接管查询，不改领域模型。生产站点的版本锁、认证、静态白名单和发布授权仍遵循项目 README。
 
+## 维护原则
+
+**让浏览器处理交互和资源加载，让数据库执行查询，让受信的服务器守住访问边界。** 有目的地址用 `a[href]`，折叠、弹层和表单用原生控件，样式与系统偏好交给 CSS。浏览器前进、后退就是查询路径；不内置私人视图。优先让媒体元素通过标准 HTTP 取资源，下载用真实链接，不用脚本搬运整份音视频。只在缺少原生能力或有明确约束时使用脚本，例如离线文件摘要核验、保留日期精度、纯文本检查和受限 PDF 绘制。
+
+不要把任意原件键、文件路径或凭据拼进 URL。是否能读取取决于每次请求的认证和当前实体的直接引用，不取决于缩略图缓存、文件扩展名或按钮是否可见。修改后用合成库在 WebKit 和 Chromium 检查长按或新标签、后退重放、键盘焦点、媒体请求与拒绝访问行为。
+
 ## 试用
 
-从 YapSB 项目根执行。`STUFFBASE_WEB` 指向包含智能视图的开发版 Web 仓库（默认为同级 `../stuffbase-web`）。需要 Node 22+、Playwright Core、Chromium 及可用的 0.6.0 YapSB 程序。
+从 YapSB 项目根执行。`STUFFBASE_WEB` 指向锁定的 Stuffbase Web 0.5.2 仓库（默认为同级 `../stuffbase-web`）。需要 Node 22+、Playwright Core、Chromium 及可用的 YapSB 0.6.5 程序。
 
 ```sh
 node --test web/*.test.mjs
@@ -45,14 +51,60 @@ YAPSB_BIN=/path/to/yapsb BROWSER_EXE=/path/to/chromium node web/explorer.mjs
 
 `GATEWAY_TEST=1` 可在合成浏览器测试中验证 HTTP 适配器；该测试拦截浏览器请求，不代替部署前对独立 SCGI 进程及实际认证网关的验收。无远程授权时保留本地选择器模式。
 
+### 并发与排队
+
+单请求模式仍接收已连接的 SCGI 流。Linux 下原生画廊建议用 `yapsb -C DIR preview-scgi --workers 4`：`--workers` 接受 1–8，标准输入必须是管理器传入的具名 Unix 监听套接字，不监听 TCP。每个工作线程只接受一个连接并等待单次预览子进程结束；其余连接留在内核队列里。子进程由 `/usr/bin/timeout` 限时 25 秒，超时后再给 1 秒退出，服务停止时必须同时终止整个进程组。
+
+使用 systemd 时，socket 设 `Accept=no`，`Backlog` 至少容纳一整页的请求，例如 128；只允许认证网关连接。使用配套的非模板 service，设 `StandardInput=socket`、`StandardOutput=null`、`StandardError=null`、`KillMode=control-group`，保留只读挂载和私有缓存。不要让服务级运行时长限制终止常驻父进程。按并发数限制整组内存和进程数；网关读取超时应计入排队时间。部署时先停止旧 socket 并排空请求，不能只修改模板服务或直接提高单次连接上限。
+
+### 原生媒体和附件（显式启用）
+
+使用配套的 Stuffbase Web、YapSB 和支持以下路由的认证网关。**旧版只有 POST 的网关不要启用此选项。** 发布时须核对上游版本锁并单独确认网关、原件读取、缩略图生成与站点切换。`--gateway` 保持原有 POST 能力；`--native-media` 只增加以下可定位资源的原生访问：
+
+```sh
+node web/assemble.mjs --gateway --thumbnails --native-media NEW_STATIC_DIRECTORY
+YAPSB_BIN=/path/to/test-yapsb BROWSER_EXE=/path/to/chromium node web/native.test-browser.mjs
+ENGINE=webkit YAPSB_BIN=/path/to/test-yapsb WEBKIT_EXE=/path/to/pw_run.sh node web/native.test-browser.mjs
+```
+
+| 同源 GET / HEAD | 解析范围 |
+| --- | --- |
+| `/media/{id}/file/{action}` | 当前 `File.blob` |
+| `/media/{id}/entry/{position}/{action}` | 当前 `FileCollection` 的直接成员，普通列表从 0 开始，稀疏列表用真实位置（可为负） |
+
+`id` 是正十进制实体编号；位置和编号都用规范整数串。地址表示**当前槽位而非不可变快照**。更换库时须隔离授权域并关闭旧页面。地址不含原件键、标题、工作区、存储地址、凭据或查询串。根据动作分别处理：
+
+- `thumbnail` 返回受限的 JPEG。启用 `--thumbnails` 时使用 `img loading="lazy"`，只装配 `thumbnail.css`，不装配手写队列。浏览器可能提前加载临近视口的衍生图；失败不自动改取原件。远端流量授权和服务端缓存要求同下。若不允许提前读取，不使用这个组合。
+- `view` 只内联许可的图片、音视频，先核对格式签名和图片尺寸。由浏览器负责解码、播放和分段请求。文本与 PDF、正文 `blob:` 和来源 `original` 继续走 POST 验证；本地选择器不变。
+- `download` 只返回 `application/octet-stream` 和 `Content-Disposition: attachment`。使用普通链接而不添加 `download` 属性：实测 WebKit 26 用该属性时下载请求可能缺少 `Sec-Fetch-Site`，不能为此放宽网关限制。禁止把 HTML、SVG、任意附件当同源页面打开。
+
+**网关边界。** 服务不提供登录。对三个动作及 HEAD、Range 逐请求使用与站点相同的身份认证，并验证 HTTPS Host、`Sec-Fetch-Site: same-origin`、若存在则同源的 Origin。只收 GET / HEAD，拒绝请求体、其他方法和查询串。禁止记录资源地址、缓存响应、缓冲到磁盘、自动重试和转发凭据。仅给私有预览进程转送 SCGI；`serve` 仍然只提供数据 API。资源响应保留 `private, no-store`、`nosniff`、`Cross-Origin-Resource-Policy: same-origin`，加 `Content-Security-Policy: default-src 'none'; sandbox`。站点自身的 `img-src`、`media-src` 同时允许 `'self'` 和 `blob:`。拒绝时返回 401/403 而不是登录页；元素加载失败后客户端通过同一认证域的 `/api/model` 复核访问。
+
+Nginx 只在已完成上述校验的资源 location 内使用下列 SCGI 参数，不能加载通用参数表。自动首项 `CONTENT_LENGTH=0` 不要重复发送。`$media_range` 在 `http` 层用 `map $http_if_range $media_range { default ''; '' $http_range; }` 定义（没有验证器时忽略带 `If-Range` 的范围）。
+
+```nginx
+scgi_pass_request_headers off;
+scgi_pass_request_body off;
+scgi_param SCGI 1;
+scgi_param REQUEST_METHOD $request_method;
+scgi_param REQUEST_URI $request_uri;
+scgi_param MEDIA_ACTION native;
+scgi_param HTTP_RANGE $media_range if_not_empty;
+scgi_buffering off;
+scgi_cache off;
+scgi_next_upstream off;
+```
+
+GET 支持单个字节范围，返回 206 或 416；多段范围或未知单位按完整响应处理，HEAD 不发正文。**分段只减少浏览器传输量。** 在没有可信的分块完整性证明时，原件 HEAD 和每次 Range 仍须在服务端完整读取并核验 SHA-256，单件上限 32 MiB。上线前用合成库实测并发和队列容量，限制网关与进程负载；不要假定原来为脚本限流设计的连接上限能承受浏览器并发。回退时先切回 POST 版站点，再撤下媒体路由。
+
 ### 文件画廊与懒加载（显式启用）
 
 普通文件列表、聊天、来源和正文保持原样，**不会为了生成缩略图而预取原件**。启用后在 File 的「字段」里选择「媒体卡片」，或将 `File.blob` 设为「媒体缩略图」，再切换到网格。集合详情用「显示缩略图」切换。网格仍来自普通 File 查询：自动选标题和原件键，非媒体文件显示扩展名，不改变命中范围。如需限制格式，对 `File.blob` 用「后缀为任一」（`suffixAny`），例如 `.png,.webp`。匹配完整键末尾而不是标题，大小写敏感，扩展名不证明文件实际类型。视频只显示首帧与播放标记，音频显示前 60 秒内的波形，PDF 显示首页；点击才进入完整查看器。
 
-1. **先确认远端原件读取和本机缓存授权。** 打开或重放带缩略图的视图时，进入视口的项目会自动向同一认证网关请求小图。未命中时，YapSB 服务端需读取一次完整原件（最大 32 MiB），核验摘要后生成最长边不超过 480 像素、最多 256 KiB 的 JPEG。浏览器不拉取原件来制图。离屏会取消客户端读取，已在执行的单次进程可能继续完成生成。
+1. **先确认远端原件读取和本机缓存授权。** 打开或重放带缩略图的视图时，浏览器会自动向同一认证网关请求小图。未命中时，YapSB 服务端需读取一次完整原件（最大 32 MiB），核验摘要后生成最长边不超过 480 像素、最多 256 KiB 的 JPEG。浏览器不拉取原件来制图。仅旧 POST 模式保证按可见性调度并在离屏时取消客户端读取，已在执行的单次进程可能继续完成生成。
 2. 给独立的 `preview-scgi` 进程设置 `YAPSB_THUMBNAIL_CACHE` 为**预先创建**的 0700 可写私有绝对目录，不使用符号链接；不得与工作区、原件仓库、站点或保存查询目录重叠。按授权范围隔离。系统服务可使用 `CacheDirectory` / `CacheDirectoryMode=0700` 配合严格只读挂载；不要给 `serve` 写权限。目录不配置时禁用生成。解码需要 Linux 下 `/usr/bin/ffmpeg`（含 fd 协议）、`pdftoppm`、`timeout`、`prlimit`；限制临时空间、内存、任务和整个进程的运行时间。保持这些解码器受信任并及时更新。
-3. 指定 `STUFFBASE_WEB` 指向锁定的 Stuffbase Web 0.5.0 源码，执行 `node web/assemble.mjs --gateway --thumbnails NEW_STATIC_DIRECTORY`，静态白名单加入 `thumbnail.js` 和 `thumbnail.css`；旧版 Web 不能启用此选项。PDF 完整预览另需下述 PDF.js。不要把缓存目录配成静态站点。关闭功能时恢复原 `--gateway` 入口并取消进程的缓存目录配置。
-4. 协议仍为 `POST /preview`，原有字段另加 `variant:"thumbnail"` 和固定 `maxBytes:262144`（指输出上限）。每次都先检查实体对完整键的直接引用，包括命中缓存时。只返回 JPEG，客户端拒收原件响应。服务器按库、存储目标、完整 `hash.ext` 和生成版本区分；同一原件被不同记录引用可共用已生成的小图。缓存分成 256 个桶，每桶 16 个固定槽，最多 4096 张（约 1 GiB 的图像上限，另计头部和临时空间）。桶锁合并并发生成，碰撞替换时核对完整缓存键，文件原子发布。缓存命中不复核仓库实物，不能代替原件核验。衍生图本身也属于敏感资料；仅在停用并排空预览进程后按授权独立清理，不属于业务库、原件同步或备份。
+3. 指定 `STUFFBASE_WEB` 指向锁定的 Stuffbase Web 源码，执行 `node web/assemble.mjs --gateway --thumbnails NEW_STATIC_DIRECTORY`，POST 版静态白名单加入 `thumbnail.js` 和 `thumbnail.css`。PDF 完整预览另需下述 PDF.js。不要把缓存目录配成静态站点。关闭功能时恢复原 `--gateway` 入口并取消进程的缓存目录配置。
+4. 未启用原生资源时，使用 `POST /preview`，原有字段另加 `variant:"thumbnail"` 和固定 `maxBytes:262144`（指输出上限）。两种模式均先检查实体的直接引用，包括命中缓存时。只返回 JPEG。服务器按库、存储目标、完整 `hash.ext` 和生成版本区分；同一原件被不同记录引用可共用已生成的小图。缓存分成 256 个桶，每桶 16 个固定槽，最多 4096 张（约 1 GiB 的图像上限，另计头部和临时空间）。桶锁合并并发生成，碰撞替换时核对完整缓存键，文件原子发布。缓存命中不复核仓库实物，不能代替原件核验。衍生图本身也属于敏感资料；仅在停用并排空预览进程后按授权独立清理，不属于业务库、原件同步或备份。
 
 合成验收：`cargo test --locked --bin yapsb --test preview -- --include-ignored`，以及 `THUMBNAIL_TEST=1 YAPSB_BIN=/path/to/new-yapsb BROWSER_EXE=/path/to/chromium node web/explorer.mjs`。后者通过临时库实际调用 `preview-scgi` 生成缩略图，测试滚动、释放与手动打开，非正式站点验收。
 

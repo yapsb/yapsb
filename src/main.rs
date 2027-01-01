@@ -85,8 +85,12 @@ enum Command {
         #[arg(long)]
         saved_queries: Option<PathBuf>,
     },
-    /// Answer one SCGI preview on stdin/stdout. Requires -C and an authenticating gateway.
-    PreviewScgi,
+    /// Answer SCGI previews (one on stdin/stdout by default). Requires -C and an authenticating gateway.
+    PreviewScgi {
+        /// Serve a private Unix listener on stdin with N workers (Linux, 1–8).
+        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u8).range(1..=8))]
+        workers: Option<u8>,
+    },
     /// Validate and apply a v3 package. Use - for stdin.
     Import {
         file: PathBuf,
@@ -307,8 +311,11 @@ fn main() -> Result<()> {
     if let Command::Help { topic, item } = command {
         return help::show(topic.as_deref(), item.as_deref());
     }
-    if let Command::PreviewScgi = command {
-        return Ok(preview::run(root.as_deref())?);
+    if let Command::PreviewScgi { workers } = command {
+        let root = root
+            .as_deref()
+            .context("preview-scgi requires explicit -C DIR")?;
+        return preview::run(root, workers);
     }
     if matches!(
         command,
@@ -572,7 +579,7 @@ fn main() -> Result<()> {
         Command::Help { .. }
         | Command::Gc { .. }
         | Command::Rm { .. }
-        | Command::PreviewScgi
+        | Command::PreviewScgi { .. }
         | Command::Push { .. }
         | Command::Pull { .. }
         | Command::Init

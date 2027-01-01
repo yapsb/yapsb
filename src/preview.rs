@@ -1,5 +1,5 @@
-//! One SCGI exchange per process. Only a trusted, authenticating gateway may
-//! connect; it and the service manager bound connections and request duration.
+//! One SCGI exchange per request process. Only a trusted, authenticating
+//! gateway may connect, including when using the optional listener pool.
 use anyhow::{ensure, Context, Result};
 use serde::Deserialize;
 use std::{
@@ -15,6 +15,9 @@ use yapsb::{
 };
 
 mod codec;
+mod media;
+mod native;
+mod pool;
 mod thumbnail;
 
 const MAX_BODY: usize = 1024;
@@ -28,9 +31,14 @@ fn decimal(s: &str) -> Result<u64> {
     Ok(s.parse()?)
 }
 
-fn content_length(input: &mut impl Read) -> Result<usize> {
-    // The fixed five fields fit comfortably even with a 20-digit body length.
-    let mut buf = [0; 256];
+enum Headers {
+    Post(usize),
+    Native(native::Request),
+}
+
+fn headers(input: &mut impl Read) -> Result<Headers> {
+    // Bound the netstring, leaving room for a raw URI and a Range header.
+    let mut buf = [0; 8192];
     let mut len = 0;
     loop {
         let mut byte = [0];
@@ -52,19 +60,22 @@ fn content_length(input: &mut impl Read) -> Result<usize> {
         .context("missing NUL")?
         .split('\0');
     ensure!(fields.next() == Some("CONTENT_LENGTH"));
-    let size = decimal(fields.next().context("missing length")?)?;
-    let mut required = BTreeMap::from([
-        ("SCGI", "1"),
-        ("REQUEST_METHOD", "POST"),
-        ("CONTENT_TYPE", "application/json"),
-        ("PREVIEW_ACTION", "preview"),
-    ]);
+    let size = fields.next().context("missing length")?;
+    let mut params = BTreeMap::new();
     while let Some(name) = fields.next() {
         let value = fields.next().context("missing value")?;
-        ensure!(required.remove(name) == Some(value));
+        ensure!(params.insert(name, value).is_none());
     }
-    ensure!(required.is_empty());
-    Ok(size.try_into()?)
+    ensure!(params.remove("SCGI") == Some("1"));
+    if size == "0" {
+        return Ok(Headers::Native(native::Request::parse(params)?));
+    }
+    ensure!(len <= 256);
+    ensure!(params.remove("REQUEST_METHOD") == Some("POST"));
+    ensure!(params.remove("CONTENT_TYPE") == Some("application/json"));
+    ensure!(params.remove("PREVIEW_ACTION") == Some("preview"));
+    ensure!(params.is_empty());
+    Ok(Headers::Post(decimal(size)?.try_into()?))
 }
 
 #[derive(Default, Deserialize, Debug, Clone, Copy)]
@@ -101,34 +112,35 @@ fn parse(body: &[u8]) -> Result<(i64, BlobId, u64, Variant)> {
 fn load(
     root: Option<&Path>,
     id: i64,
-    key: &BlobId,
     limit: u64,
     variant: Variant,
-) -> Result<Option<Vec<u8>>> {
+    select: impl FnOnce(&str, &serde_json::Value) -> Result<BlobId>,
+) -> Result<(BlobId, Option<Vec<u8>>)> {
     let root = std::path::absolute(root.context("explicit workspace required")?)?;
     ensure!(root.symlink_metadata()?.is_dir());
     let lock = File::open(&root)?;
     fs2::FileExt::try_lock_shared(&lock)?;
     ensure!(repository::has_database(&root)?);
-    {
+    let key = {
         let sb = SB::open_readonly(root.join(SB_FILE), &MODEL)?;
         let object = sb.get(id)?;
         let kind = object["type"].as_str().context("missing type")?;
-        ensure!(validation::object_digests(kind, &object["data"])?.contains(key.as_str()));
-    }
+        select(kind, &object["data"])?
+    };
     // Even a warm thumbnail must pass the same live owner check first.
     let config = Config::load(&root)?;
-    match variant {
-        Variant::Original => config.store(&root)?.get_limited(key, limit),
-        Variant::Thumbnail => thumbnail::get(&root, &config, key),
-    }
+    let bytes = match variant {
+        Variant::Original => config.store(&root)?.get_limited(&key, limit)?,
+        Variant::Thumbnail => thumbnail::get(&root, &config, &key)?,
+    };
+    Ok((key, bytes))
 }
 
-fn process(
+fn post(
     root: Option<&Path>,
+    size: usize,
     mut input: impl Read,
 ) -> Result<(&'static str, Vec<u8>), &'static str> {
-    let size = content_length(&mut input).map_err(|_| INVALID)?;
     if size > MAX_BODY {
         return Err(TOO_LARGE);
     }
@@ -136,34 +148,51 @@ fn process(
     let mut body = [0; MAX_BODY];
     input.read_exact(&mut body[..size]).map_err(|_| INVALID)?;
     let (id, key, limit, variant) = parse(&body[..size]).map_err(|_| INVALID)?;
-    let bytes = load(root, id, &key, limit, variant)
-        .map_err(|_| MISSING)?
-        .ok_or(TOO_LARGE)?;
+    let (_, bytes) = load(root, id, limit, variant, |kind, data| {
+        ensure!(validation::object_digests(kind, data)?.contains(key.as_str()));
+        Ok(key)
+    })
+    .map_err(|_| MISSING)?;
     let mime = match variant {
         Variant::Original => "application/octet-stream",
         Variant::Thumbnail => "image/jpeg",
     };
-    Ok((mime, bytes))
+    Ok((mime, bytes.ok_or(TOO_LARGE)?))
 }
 
-pub fn run(root: Option<&Path>) -> io::Result<()> {
-    let (status, mime, bytes) = match process(root, io::stdin().lock()) {
-        Ok((mime, bytes)) => ("200 OK", mime, bytes),
-        Err(status) => (status, "application/octet-stream", Vec::new()),
-    };
-    let mut out = io::stdout().lock();
+fn write_headers(out: &mut impl Write, status: &str, mime: &str, len: usize) -> io::Result<()> {
     write!(
         out,
         "Status: {status}\r\n\
-         Content-Type: {mime}\r\n\
-        Content-Length: {}\r\n\
+        Content-Type: {mime}\r\n\
+        Content-Length: {len}\r\n\
         Cache-Control: private, no-store\r\n\
-        X-Content-Type-Options: nosniff\r\n\
-        Content-Disposition: attachment\r\n\r\n",
-        bytes.len()
-    )?;
-    out.write_all(&bytes)?;
-    out.flush()
+        X-Content-Type-Options: nosniff\r\n"
+    )
+}
+
+fn exchange(root: Option<&Path>, mut input: impl Read, out: &mut impl Write) -> io::Result<()> {
+    let size = match headers(&mut input) {
+        Ok(Headers::Native(request)) => return request.respond(root, out),
+        Ok(Headers::Post(size)) => size,
+        Err(_) => return native::error(out, INVALID),
+    };
+    let (status, mime, bytes) = match post(root, size, input) {
+        Ok((mime, bytes)) => ("200 OK", mime, bytes),
+        Err(status) => (status, "application/octet-stream", Vec::new()),
+    };
+    write_headers(out, status, mime, bytes.len())?;
+    out.write_all(b"Content-Disposition: attachment\r\n\r\n")?;
+    out.write_all(&bytes)
+}
+
+pub fn run(root: &Path, workers: Option<u8>) -> Result<()> {
+    if let Some(workers) = workers {
+        return pool::run(root, workers);
+    }
+    let mut out = io::stdout().lock();
+    exchange(Some(root), io::stdin().lock(), &mut out)?;
+    Ok(out.flush()?)
 }
 
 #[cfg(test)]
@@ -179,7 +208,10 @@ mod tests {
     #[test]
     fn exact_scgi_fields_and_netstring() {
         let valid = frame(HEAD);
-        assert_eq!(content_length(&mut valid.as_bytes()).unwrap(), 1024);
+        assert!(matches!(
+            headers(&mut valid.as_bytes()),
+            Ok(Headers::Post(1024))
+        ));
         for invalid in [
             format!("0{valid}"),
             format!("+{valid}"),
@@ -197,22 +229,81 @@ mod tests {
             frame(&format!("{HEAD}CONTENT_LENGTH\x001024\0")),
             frame(&format!("SCGI\x001\0{}", HEAD.replace("SCGI\x001\0", ""))),
         ] {
-            assert!(content_length(&mut invalid.as_bytes()).is_err());
+            assert!(headers(&mut invalid.as_bytes()).is_err());
+        }
+    }
+
+    #[test]
+    fn native_headers_are_distinct_and_use_raw_canonical_paths() {
+        const GET: &str = "CONTENT_LENGTH\x000\0SCGI\x001\0REQUEST_METHOD\0GET\0REQUEST_URI\0/media/1/file/view\0MEDIA_ACTION\0native\0";
+        let valid = |h: &str| matches!(headers(&mut frame(h).as_bytes()), Ok(Headers::Native(_)));
+        assert!(valid(GET));
+        assert!(valid(&format!("{GET}HTTP_RANGE\0\0")));
+        assert!(valid(&format!(
+            "{GET}HTTP_RANGE\0bytes=0-{}\0",
+            "9".repeat(256)
+        )));
+        assert!(valid(&GET.replace("GET", "HEAD").replace(
+            "1/file/view",
+            "9223372036854775807/entry/-9223372036854775808/thumbnail"
+        )));
+        for wrong in [
+            GET.replace("\x000\0", "\x0000\0"),
+            GET.replace("\x000\0", "\x001\0"),
+            GET.replace("GET", "POST"),
+            GET.replace("SCGI\x001\0", ""),
+            GET.replace("native", "preview"),
+            GET.replace("REQUEST_URI", "DOCUMENT_URI"),
+            GET.replace("MEDIA_ACTION\0native\0", ""),
+            format!("{GET}HTTP_COOKIE\0test\0"),
+            format!("{GET}PREVIEW_ACTION\0preview\0"),
+            format!("{GET}HTTP_RANGE\0\0HTTP_RANGE\0\0"),
+            format!("{GET}HTTP_RANGE\0bytes=1-2\r\nfoo\0"),
+            format!("{GET}CONTENT_LENGTH\x000\0"),
+        ] {
+            assert!(headers(&mut frame(&wrong).as_bytes()).is_err());
+        }
+        for path in [
+            "0/file/view",
+            "01/file/view",
+            "+1/file/view",
+            "-1/file/view",
+            "9223372036854775808/file/view",
+            "1/entry/+1/view",
+            "1/entry/01/view",
+            "1/entry/-0/view",
+            "1/entry/9223372036854775808/view",
+            "1/entry//view",
+            "1/file/view?",
+            "1/file/view?key=abc",
+            "1/file/view/",
+            "1/file/../view",
+            "1/file/%76iew",
+            "1/file/original",
+            "1/blob/view",
+        ] {
+            assert!(!valid(&GET.replace("1/file/view", path)), "{path}");
         }
     }
 
     #[test]
     fn body_is_bounded_and_exactly_one_frame_is_consumed() {
+        fn expect(input: impl Read, status: &str) {
+            let mut reply = Vec::new();
+            exchange(None, input, &mut reply).unwrap();
+            assert!(reply.starts_with(format!("Status: {status}\r\n").as_bytes()));
+            assert!(reply.ends_with(b"\r\n\r\n"));
+        }
         let oversized = frame(&HEAD.replace("1024", "1025"));
-        assert_eq!(process(None, oversized.as_bytes()), Err(TOO_LARGE));
-        assert_eq!(process(None, frame(HEAD).as_bytes()), Err(INVALID));
+        expect(oversized.as_bytes(), TOO_LARGE);
+        expect(frame(HEAD).as_bytes(), INVALID);
         let body = format!(
             r#"{{"id":"1","key":"{}.bin","maxBytes":1}}"#,
             "a".repeat(64)
         );
         let input = format!("{}{body:1024}next", frame(HEAD));
         let mut input = input.as_bytes();
-        assert_eq!(process(None, &mut input), Err(MISSING));
+        expect(&mut input, MISSING);
         assert_eq!(input, b"next");
     }
 

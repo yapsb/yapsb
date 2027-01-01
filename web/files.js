@@ -1,5 +1,11 @@
-import { reference, previewButton } from './original.js';
+import { reference as resource, previewButton } from './original.js';
 import { imageViewer, videoViewer, audioViewer } from '../media.js';
+
+// Only these two domain fields have stable, addressable slots. In particular
+// a Source.original on a File is not the same thing as that File's blob.
+function reference(key,id,title,position) {
+  return { ...resource(key,id,title,position), slot:position == null ? 'file' : 'entry' };
+}
 
 function cover(ctx, entry, open) {
   if (!ctx.thumbnail) return;

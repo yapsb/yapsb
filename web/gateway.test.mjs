@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { assemble } from './assemble.mjs';
-import { readOriginal, readThumbnail } from './gateway.js';
+import { nativeMedia, readOriginal, readThumbnail } from './gateway.js';
 import { originalReader, reference } from './original.js';
 
 const key = 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad.txt';
@@ -13,6 +13,38 @@ const fail = message => { throw Error(message); };
 test('assembly cannot mix the demo binding with the gateway',()=>{
   assert.throws(()=>assemble(undefined,{demo:true,gateway:true}),/不能同时/);
   assert.throws(()=>assemble(undefined,{thumbnails:true}),/gateway/);
+  assert.throws(()=>assemble(undefined,{nativeMedia:true}),/gateway/);
+});
+
+test('native addresses cover only explicit slots, not source keys or labels',()=>{
+  const entry = reference(key,id,'untrusted/title');
+  assert.equal(nativeMedia.url(entry,'view'),undefined);
+  assert.equal(nativeMedia.url({...entry,slot:'file'},'thumbnail'),`/media/${id}/file/thumbnail`);
+  for (const position of [0,'-5','9223372036854775807','-9223372036854775808']) {
+    assert.equal(nativeMedia.url({...entry,slot:'entry',position},'download'),`/media/${id}/entry/${position}/download`);
+  }
+  for (const position of [undefined,'-0','01','../2','9223372036854775808',Number.MAX_SAFE_INTEGER+1])
+    assert.equal(nativeMedia.url({...entry,slot:'entry',position},'view'),undefined);
+  assert.equal(nativeMedia.url({...entry,slot:'file',id:'../3'},'view'),undefined);
+  assert.equal(nativeMedia.url({...entry,slot:'file'},'//example.invalid'),undefined);
+});
+
+test('broken images coalesce access checks and never revoke a different page',async t=>{
+  const deny = t.mock.fn();
+  const fetch = t.mock.method(globalThis,'fetch',async()=>new Response(null,{status:200}));
+  const check = signal=>nativeMedia.checkAccess({signal,deny});
+  await Promise.all([check(options.signal),check(options.signal)]);
+  assert.equal(fetch.mock.callCount(),1);
+  assert.equal(fetch.mock.calls[0].arguments[0],'/api/model');
+  assert.equal(deny.mock.callCount(),0);
+  fetch.mock.mockImplementation(async()=>new Response(null,{status:401}));
+  const previous = new AbortController();
+  const stale = check(previous.signal);
+  previous.abort();
+  await stale;
+  assert.equal(deny.mock.callCount(),0);
+  await check(options.signal);
+  assert.equal(deny.mock.callCount(),1);
 });
 
 test('thumbnails request a bounded variant, never fall back to originals, and stop on denial',async t=>{

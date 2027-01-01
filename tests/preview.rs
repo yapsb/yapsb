@@ -13,6 +13,11 @@ const KEY: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f2001
 const OK: &str = "200 OK";
 const MISSING: &str = "404 Not Found";
 const TOO_LARGE: &str = "413 Payload Too Large";
+const PARTIAL: &str = "206 Partial Content";
+
+fn png() -> Vec<u8> {
+    hex::decode("89504e470d0a1a0a0000000d4948445200000001000000010804000000b51c0c020000000b4944415478da6364f80f00010501012718e3660000000049454e44ae426082").unwrap()
+}
 
 struct Lab(TempDir);
 
@@ -112,6 +117,31 @@ impl Lab {
         body.to_vec()
     }
 
+    fn native(&self, method: &str, path: &str, range: &str, status: &str) -> (String, Vec<u8>) {
+        let head = format!("CONTENT_LENGTH\x000\0SCGI\x001\0REQUEST_METHOD\0{method}\0REQUEST_URI\0/media/{path}\0MEDIA_ACTION\0native\0HTTP_RANGE\0{range}\0");
+        let frame = format!("{}:{head},", head.len());
+        let response = self.run(&["preview-scgi"], frame.as_bytes());
+        let at = response.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let headers = std::str::from_utf8(&response[..at]).unwrap();
+        let body = &response[at + 4..];
+        assert!(
+            headers.starts_with(&format!("Status: {status}\r\n")),
+            "{headers}"
+        );
+        assert!(headers.contains("Cache-Control: private, no-store"));
+        assert!(headers.contains("X-Content-Type-Options: nosniff"));
+        assert!(headers.contains("Cross-Origin-Resource-Policy: same-origin"));
+        if method == "HEAD" || status.starts_with('4') {
+            assert!(body.is_empty());
+        }
+        if method != "HEAD" || status.starts_with('4') {
+            assert!(headers
+                .lines()
+                .any(|h| h == format!("Content-Length: {}", body.len())));
+        }
+        (headers.to_owned(), body.to_vec())
+    }
+
     fn use_rclone(&self) {
         let config = self.0.path().join("local.conf");
         fs::write(&config, "[stage]\ntype = local\n").unwrap();
@@ -147,12 +177,113 @@ fn only_exact_direct_references_are_previewable() {
     for id in [literal, post, i64::MAX] {
         lab.expect(id, KEY, 1, MISSING, b"");
     }
+    for id in [collection, writing, source, post, i64::MAX] {
+        lab.native("GET", &format!("{id}/file/download"), "", MISSING);
+    }
     let alternate = lab.json(&["put", "-", "--ext", "md"], b"abc");
     lab.expect(file, alternate.as_str().unwrap(), 3, MISSING, b"");
     lab.expect(file, "invalid-key", 3, "400 Bad Request", b"");
     lab.expect(file, KEY, 2, TOO_LARGE, b"");
     fs::write(lab.root().join("repo/ba").join(KEY), b"bad").unwrap();
     lab.expect(file, KEY, 3, MISSING, b"");
+}
+
+#[test]
+fn native_media_selects_only_the_requested_slot() {
+    let lab = Lab::new();
+    let image = png();
+    let key = lab.json(&["put", "-", "--ext", "png"], &image);
+    let file = lab.local("File", json!({"blob":key}));
+    lab.native("GET", &format!("{file}/file/view?x"), "", "400 Bad Request");
+    let (headers, body) = lab.native("GET", &format!("{file}/file/view"), "bytes=2-5", PARTIAL);
+    assert!(headers.contains("Content-Type: image/png"));
+    assert_eq!(body, &image[2..6]);
+    let plain = lab.local(
+        "FileCollection",
+        json!({"entries":[
+            {"title":"private name","blob":KEY}, {"title":"image","blob":key}
+        ]}),
+    );
+    let sparse = lab.local(
+        "FileCollection",
+        json!({"entries":{"positioned":[
+            {"position":"-7","value":{"title":"page","blob":key}},
+            {"position":"9223372036854775807","value":{"title":"last","blob":KEY}}
+        ]}}),
+    );
+    for slot in [
+        format!("{file}/file"),
+        format!("{plain}/entry/1"),
+        format!("{sparse}/entry/-7"),
+    ] {
+        let (headers, body) = lab.native("GET", &format!("{slot}/view"), "", OK);
+        assert!(headers.contains("Content-Type: image/png"));
+        assert!(headers.contains("Content-Disposition: inline"));
+        assert_eq!(body, image);
+    }
+    for slot in [
+        format!("{file}/entry/0"),
+        format!("{plain}/entry/-1"),
+        format!("{plain}/entry/2"),
+        format!("{sparse}/entry/0"),
+    ] {
+        lab.native("GET", &format!("{slot}/download"), "", MISSING);
+    }
+    for slot in [
+        format!("{plain}/entry/0"),
+        format!("{sparse}/entry/9223372036854775807"),
+    ] {
+        lab.native("GET", &format!("{slot}/view"), "", MISSING);
+        let (headers, body) = lab.native("GET", &format!("{slot}/download"), "", OK);
+        assert!(headers.contains("Content-Type: application/octet-stream"));
+        assert!(headers.contains("Content-Disposition: attachment; filename=\"download.txt\""));
+        assert!(!headers.contains(KEY) && !headers.contains("private name"));
+        assert_eq!(body, b"abc");
+    }
+    let markup = b"<svg>not an image</svg>";
+    for ext in ["svg", "png"] {
+        let key = lab.json(&["put", "-", "--ext", ext], markup);
+        let id = lab.local("File", json!({"blob":key}));
+        lab.native("GET", &format!("{id}/file/view"), "bytes=0-1", MISSING);
+        let (headers, body) = lab.native("GET", &format!("{id}/file/download"), "", OK);
+        assert!(headers.contains("Content-Type: application/octet-stream"));
+        if ext == "svg" {
+            assert!(headers.contains("filename=\"download.bin\""));
+        }
+        assert_eq!(body, markup);
+    }
+}
+
+#[test]
+fn native_ranges_and_head_require_verified_whole_originals() {
+    let lab = Lab::new();
+    let id = lab.local("File", json!({"blob":KEY}));
+    let path = format!("{id}/file/download");
+    let (head, _) = lab.native("HEAD", &path, "bytes=1-1", OK);
+    assert!(head.contains("Content-Length: 3\r\n"));
+    assert!(head.contains("Accept-Ranges: bytes"));
+    assert!(!head.contains("Content-Range"));
+    for spec in ["bytes=1-", "bytes=-2", "bytes=1-2", "bytes=1-99"] {
+        let (headers, body) = lab.native("GET", &path, spec, PARTIAL);
+        assert_eq!(body, b"bc");
+        assert!(headers.contains("Content-Range: bytes 1-2/3"));
+        assert!(headers.contains("Accept-Ranges: bytes"));
+    }
+    let (headers, _) = lab.native("GET", &path, "bytes=3-", "416 Range Not Satisfiable");
+    assert!(headers.contains("Content-Range: bytes */3"));
+    assert_eq!(lab.native("GET", &path, "bytes=0-0,2-2", OK).1, b"abc");
+    let blob = lab.root().join("repo/ba").join(KEY);
+    fs::write(&blob, b"abx").unwrap();
+    lab.native("GET", &path, "bytes=0-1", MISSING);
+    lab.native("HEAD", &path, "", MISSING);
+    fs::File::options()
+        .write(true)
+        .open(&blob)
+        .unwrap()
+        .set_len(32 * 1024 * 1024 + 1)
+        .unwrap();
+    lab.native("GET", &path, "bytes=0-1", TOO_LARGE);
+    lab.native("HEAD", &path, "", TOO_LARGE);
 }
 
 #[test]
@@ -233,6 +364,8 @@ fn invalid_cache_directories_and_unknown_formats_do_not_touch_storage() {
     fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
     let cache = lab.0.path().join("thumbs");
     lab.thumbnail(id, key, MISSING);
+    lab.native("GET", &format!("{id}/file/thumbnail"), "", MISSING);
+    lab.native("GET", &format!("{txt}/file/view"), "", MISSING);
     assert!(!cache.exists());
     std::os::unix::fs::symlink(lab.root(), &cache).unwrap();
     lab.thumbnail(id, key, MISSING);
@@ -254,7 +387,7 @@ fn lazy_thumbnail_reuses_only_verified_derivatives_after_a_fresh_owner_check() {
     let cache = lab.0.path().join("thumbs");
     fs::create_dir(&cache).unwrap();
     fs::set_permissions(&cache, fs::Permissions::from_mode(0o700)).unwrap();
-    let original = hex::decode("89504e470d0a1a0a0000000d4948445200000001000000010804000000b51c0c020000000b4944415478da6364f80f00010501012718e3660000000049454e44ae426082").unwrap();
+    let original = png();
     let key = lab.json(&["put", "-", "--ext", "png"], &original);
     let key = key.as_str().unwrap();
     let id = lab.local("File", json!({"blob":key}));
@@ -276,6 +409,10 @@ fn lazy_thumbnail_reuses_only_verified_derivatives_after_a_fresh_owner_check() {
     let path = lab.root().join("repo").join(&key[..2]).join(key);
     fs::write(&path, b"unreadable original").unwrap();
     assert_eq!(lab.thumbnail(collection, key, OK), thumb);
+    let (headers, body) = lab.native("GET", &format!("{collection}/entry/0/thumbnail"), "", OK);
+    assert!(headers.contains("Content-Type: image/jpeg"));
+    assert_eq!(body, thumb);
+    lab.native("GET", &format!("{id}/file/view"), "", MISSING);
     lab.expect(id, key, 100, MISSING, &[]);
     lab.json(
         &["replace", &id.to_string(), "-"],
@@ -284,5 +421,6 @@ fn lazy_thumbnail_reuses_only_verified_derivatives_after_a_fresh_owner_check() {
             .as_bytes(),
     );
     lab.thumbnail(id, key, MISSING);
+    lab.native("GET", &format!("{id}/file/thumbnail"), "", MISSING);
     assert_eq!(lab.thumbnail(collection, key, OK), thumb);
 }

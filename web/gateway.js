@@ -1,5 +1,31 @@
 import { reference } from './original.js';
 
+// Only the entry script can enable this provider. Neither keys nor titles
+// become URL components. The gateway resolves the *current* direct member.
+const owner = id => typeof id === 'string' && /^[1-9][0-9]{0,18}$/.test(id) && BigInt(id) <= 9223372036854775807n;
+let checking;
+export const nativeMedia = {
+  url({id,slot,position},variant) {
+    if (!owner(id) || !['thumbnail','view','download'].includes(variant)) return;
+    if (slot === 'file' && position == null) return `/media/${id}/file/${variant}`;
+    if (slot !== 'entry' || !(typeof position === 'string' || Number.isSafeInteger(position)) ||
+        !/^(?:0|-?[1-9][0-9]{0,18})$/.test(position) || BigInt(position) < -9223372036854775808n ||
+        BigInt(position) > 9223372036854775807n) return;
+    return `/media/${id}/entry/${position}/${variant}`;
+  },
+  // Element errors do not carry HTTP status. Recheck the same gate once for
+  // concurrent failures; never retry by fetching the original or a second URL.
+  async checkAccess({signal,deny}) {
+    if (signal.aborted) return;
+    checking ??= fetch('/api/model',{mode:'same-origin',redirect:'error',cache:'no-store'})
+      .then(response=>{
+        response.body?.cancel().catch(()=>{});
+        return response.status === 401 || response.status === 403;
+      },()=>false).finally(()=>{ checking = undefined; });
+    if (await checking && !signal.aborted) deny?.();
+  },
+};
+
 // Only the trusted entry point opts in. The server must independently check
 // access to the entity and its reference to this exact original.
 export async function readOriginal(key,{ signal, maxBytes, id, deny }) {
@@ -14,7 +40,7 @@ async function fetchPreview(body,mime,{signal,deny}) {
   const {key,id,maxBytes} = body;
   signal.throwIfAborted();
   reference(key,id);
-  if (typeof id !== 'string' || !/^[1-9][0-9]{0,18}$/.test(id) || BigInt(id) > 9223372036854775807n ||
+  if (!owner(id) ||
       !Number.isSafeInteger(maxBytes) || maxBytes < 1 || maxBytes > 32*1024*1024)
     throw Error('原件预览参数无效。');
 

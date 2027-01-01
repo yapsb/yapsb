@@ -252,6 +252,14 @@ model_fields! {
     }
 }
 
+/// One use of an original, without any source identifiers or content.
+pub(crate) enum BlobField {
+    SourceOriginal,
+    FileBlob,
+    EntryBlob(i64),
+    WritingBody,
+}
+
 impl Object {
     pub fn parse(kind: &str, data: &Value) -> Result<Self> {
         let object = Self::decode(kind, data)?;
@@ -262,16 +270,20 @@ impl Object {
     // BlobId lowers to an ordinary Token. Only typed fields identify originals;
     // a tag or source ID that happens to look like a filename is not a reference.
     pub(crate) fn visit_blobs(&self, mut emit: impl FnMut(&BlobId)) {
+        self.visit_blob_fields(|blob, _| emit(blob));
+    }
+
+    pub(crate) fn visit_blob_fields(&self, mut emit: impl FnMut(&BlobId, BlobField)) {
         let base = match self {
             Self::Identity(i) => &i.base,
             Self::Contact(c) => &c.base,
             Self::File(f) => {
-                emit(&f.blob);
+                emit(&f.blob, BlobField::FileBlob);
                 &f.content.record.base
             }
             Self::FileCollection(c) => {
-                for entry in &c.entries {
-                    emit(&entry.blob);
+                for (position, entry) in c.entries.positioned() {
+                    emit(&entry.blob, BlobField::EntryBlob(position));
                 }
                 &c.content.record.base
             }
@@ -282,7 +294,7 @@ impl Object {
         };
         for source in base.sources.iter() {
             if let Some(original) = &source.original {
-                emit(original);
+                emit(original, BlobField::SourceOriginal);
             }
         }
     }

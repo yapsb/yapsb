@@ -28,10 +28,14 @@ export async function fixtures({ browser, put, cli, blob }) {
   wav.writeUInt32LE(16,16); wav.writeUInt16LE(1,20); wav.writeUInt16LE(1,22);
   wav.writeUInt32LE(8000,24); wav.writeUInt32LE(16000,28); wav.writeUInt16LE(2,32);
   wav.writeUInt16LE(16,34); wav.write('data',36); wav.writeUInt32LE(wav.length-44,40);
-  for (let i=0;i<8000;i++) wav.writeInt16LE(Math.round(2000*Math.sin(i*Math.PI*440/4000)),44+2*i);
+  for (let i=0;i<8000;i++) {
+    const amplitude = 18000 * Math.sin(i*Math.PI/2000)**2 * Math.cos(i*Math.PI/1250)**2;
+    wav.writeInt16LE(Math.round(amplitude*Math.sin(i*Math.PI*440/4000)),44+2*i);
+  }
   file('试音.wav',put('wav',wav));
   if (process.env.FFMPEG_BIN) file('短片.webm',put('webm',execFileSync(process.env.FFMPEG_BIN,
-    ['-nostdin','-loglevel','error','-f','lavfi','-i','color=c=teal:size=128x96:rate=8','-t','0.5','-c:v','libvpx','-f','webm','-'])));
+    ['-nostdin','-loglevel','error','-f','lavfi','-i','gradients=s=320x240:r=8:c0=0x154b63:c1=0xf0ad74:x0=0:y0=20:x1=300:y1=170',
+      '-t','0.5','-pix_fmt','yuv420p','-c:v','libvpx','-f','webm','-'])));
   file('示例.bin',put('bin','not a preview'));
   const id = cli(['local','-'],JSON.stringify({type:'FileCollection',data:{content:{title:'第一幕舞台资料'},entries:{positioned:[
     {position:'-5',value:{title:'第一幕 · 纸月初升',blob:cover}}, {position:'33',value:{title:'道具代码',blob}},

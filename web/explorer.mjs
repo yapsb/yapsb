@@ -11,6 +11,8 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { assemble } from './assemble.mjs';
 import { fixtures, gatewayFixtures, checkPreviews } from './preview-tests.mjs';
+import { thumbnailGateway, checkGallery } from './thumbnail-tests.mjs';
+import { checkGroupView, groupFixtures } from './group-tests.mjs';
 
 const { chromium } = createRequire(import.meta.url)('playwright-core');
 const project = fileURLToPath(new URL('../',import.meta.url));
@@ -22,7 +24,10 @@ const env = { PATH:process.env.PATH, HOME:tmp, TMPDIR:tmp };
 const cli = (args,input) => JSON.parse(execFileSync(bin,['-C',work,...args],{ env,input }));
 const preview = process.env.PREVIEW === '1';
 const localPicker = process.env.LOCAL_PICKER === '1';
-const gateway = process.env.GATEWAY_TEST === '1';
+const thumbnails = process.env.THUMBNAIL_TEST === '1';
+const groups = process.env.GROUP_VIEW_TEST === '1';
+const gateway = thumbnails || process.env.GATEWAY_TEST === '1';
+const covers = [];
 const demo = !localPicker && !gateway;
 const allowed = new Map(), reads = [];
 function put(ext,data) {
@@ -42,7 +47,9 @@ async function checkPreview(request,origin) {
   assert.equal(headers['x-stuffbase-action'],'preview');
   const body = request.postDataJSON();
   const { id, key, maxBytes } = body;
-  assert.deepEqual(body,{id,key,maxBytes});
+  if (thumbnails && body.variant === 'thumbnail') {
+    assert.deepEqual(body,{id,key,maxBytes:262144,variant:'thumbnail'});
+  } else assert.deepEqual(body,{id,key,maxBytes});
   assert.match(id,/^[1-9][0-9]{0,18}$/);
   assert.ok(allowed.has(key));
   const item = cli(['get',id]);
@@ -59,15 +66,22 @@ async function checkPreview(request,origin) {
 let server,browser,owners,denyPreview = false;
 try {
   assert.ok(!gateway || !localPicker,'GATEWAY_TEST and LOCAL_PICKER are mutually exclusive');
-  assemble(site,{ demo, gateway });
+  assemble(site,{ demo, gateway, thumbnails });
   mkdirSync(saved,{ mode:0o700 });
   cli(['init']);
   const blob = put('txt','abc');
   const {bindings} = cli(['import',resolve(project,'examples/library.json')]);
   cli(['import',resolve(project,'examples/increment.yaml'),'--format','yaml']);
+  if (groups) groupFixtures(cli,bindings);
   browser = await chromium.launch({ headless:!preview, executablePath:process.env.BROWSER_EXE, args:['--disable-gpu'] });
   const collection = await fixtures({ browser, put, cli, blob });
   if (gateway) owners = gatewayFixtures({ cli, put, bindings, collection, blob });
+  if (thumbnails) {
+    mkdirSync(join(tmp,'thumbs'),{mode:0o700});
+    for (let i=0; i<12; i++) cli(['local','-'],JSON.stringify({type:'File',data:{
+      content:{title:`分镜 ${i+1}`},blob:collection.key,
+    }}));
+  }
   server = spawn(bin,['-C',work,'serve','--port','0','--saved-queries',saved],{ env,stdio:['ignore','pipe','inherit'] });
   const [line] = await Promise.race([once(server.stdout,'data'),once(server,'exit').then(()=>{throw Error('启动失败')})]);
   const url = new URL(line.toString().trim());
@@ -101,6 +115,11 @@ try {
       assert.equal(target.href,new URL('/preview',url).href);
       const params = await checkPreview(request,url.origin);
       if (denyPreview) return route.fulfill({status:403,body:'synthetic denial'});
+      if (params.variant === 'thumbnail') {
+        covers.push(params.id);
+        const jpeg = await thumbnailGateway({bin,work,env,cache:join(tmp,'thumbs')},params);
+        return route.fulfill({contentType:'image/jpeg',body:jpeg});
+      }
       const body = await cat(request.frame(),params);
       return route.fulfill({contentType:'application/octet-stream',body});
     }
@@ -115,7 +134,10 @@ try {
   // Route assertions must still unwind through the synthetic workspace cleanup.
   await page.context().route('**/*',route=>handle(route).catch(failure.reject));
   await Promise.race([failure.promise,page.goto(url.href)]);
-  await Promise.race([failure.promise,preview ? once(page,'close') : exercise(page,url,queries,paths,errors)]);
+  if (groups && !preview) {
+    await Promise.race([failure.promise,checkGroupView(page,url,queries)]);
+    assert.deepEqual(errors,[]);
+  } else await Promise.race([failure.promise,preview ? once(page,'close') : exercise(page,url,queries,paths,errors)]);
 } finally {
   await browser?.close();
   if (server?.pid && server.exitCode === null) { const stop=once(server,'exit'); server.kill(); await stop; }
@@ -252,6 +274,10 @@ async function exercise(page,url,queries,paths,errors) {
   await page.locator('.yapsb-byline .view-badge').filter({hasText:'道具组'}).first().waitFor();
   assert.deepEqual(queries.at(-1).select,grouped.select);
   await fits();
+  if (thumbnails) {
+    assert.deepEqual(covers,[]);
+    await checkGallery({page,covers,reads,shot,queries});
+  }
   assert.deepEqual([...paths].sort(),['/api/get','/api/model','/api/query','/api/saved']);
   assert.deepEqual(errors,[]);
   if (gateway) {

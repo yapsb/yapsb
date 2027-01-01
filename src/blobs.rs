@@ -1,4 +1,6 @@
-//! Immutable hash.ext originals and a single mutable snapshot in the same repository.
+//! Content-addressed originals and a single mutable snapshot in the same repository.
+pub mod cleanup;
+mod inventory;
 use crate::domain::BlobId;
 use anyhow::{ensure, Context, Result};
 use serde::Deserialize;

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { assemble } from './assemble.mjs';
-import { readOriginal } from './gateway.js';
+import { readOriginal, readThumbnail } from './gateway.js';
 import { originalReader, reference } from './original.js';
 
 const key = 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad.txt';
@@ -12,6 +12,29 @@ const fail = message => { throw Error(message); };
 
 test('assembly cannot mix the demo binding with the gateway',()=>{
   assert.throws(()=>assemble(undefined,{demo:true,gateway:true}),/不能同时/);
+  assert.throws(()=>assemble(undefined,{thumbnails:true}),/gateway/);
+});
+
+test('thumbnails request a bounded variant, never fall back to originals, and stop on denial',async t=>{
+  const jpeg = Uint8Array.of(255,216,255,1,255,217);
+  const headers = {'Content-Type':'image/jpeg'};
+  const fetch = t.mock.method(globalThis,'fetch',async()=>new Response(jpeg,{headers}));
+  const entry = {id,key:key.replace('.txt','.png')};
+  const deny = t.mock.fn();
+  const load = () => readThumbnail(entry,{signal:options.signal,deny});
+  const blob = await load();
+  assert.equal(blob.type,'image/jpeg');
+  assert.deepEqual(new Uint8Array(await blob.arrayBuffer()),jpeg);
+  const [url,request] = fetch.mock.calls[0].arguments;
+  assert.equal(url,'/preview');
+  assert.deepEqual(JSON.parse(request.body),{...entry,variant:'thumbnail',maxBytes:262144});
+  for (const respond of [()=>new Response(jpeg,{headers:binary}),()=>new Response('not jpeg',{headers}),
+    ()=>new Response(jpeg,{headers:{...headers,'Content-Length':'262145'}}),()=>new Response(null,{status:401})]) {
+    fetch.mock.mockImplementation(respond);
+    await assert.rejects(load());
+  }
+  assert.equal(fetch.mock.callCount(),5);
+  assert.equal(deny.mock.callCount(),1);
 });
 
 test('preview POST only sends the exact owner, key and limit; the reader still verifies SHA-256',async t=>{

@@ -303,6 +303,13 @@ pub fn pull(
 }
 
 pub(crate) fn decode(archive: &Path, library_id: &str, destination: &Path) -> Result<()> {
+    unpack(archive, library_id, destination)?;
+    verify(destination)
+}
+
+/// Check only the v2 envelope. History must also verify the extracted database
+/// and domain with the matching model before accepting any references.
+pub(crate) fn unpack(archive: &Path, library_id: &str, destination: &Path) -> Result<()> {
     let mut decoder = zstd::Decoder::new(File::open(archive)?)?;
     let mut magic = [0; 8];
     let mut id = [0; 32];
@@ -326,5 +333,5 @@ pub(crate) fn decode(archive: &Path, library_id: &str, destination: &Path) -> Re
     );
     extract(&mut decoder, destination, bytes)?;
     ensure!(decoder.read(&mut [0])? == 0, "trailing snapshot data");
-    verify(destination)
+    Ok(())
 }

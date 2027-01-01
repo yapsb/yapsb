@@ -10,7 +10,10 @@ use std::{
 };
 use stuffbase::Database as SB;
 use yapsb::{
-    blobs::BlobStore,
+    blobs::{
+        cleanup::{self, Operation},
+        BlobStore,
+    },
     config::Config,
     domain::{self, MODEL},
     import, repository,
@@ -112,6 +115,37 @@ enum Command {
     },
     /// Write verified bytes to stdout, never via the web listener.
     Cat { blob_id: String },
+    /// List exact references to a full hash.ext in the working database only.
+    Refs { blob_id: String },
+    /// Remove one unreferenced original after independent verified backup. Requires -C.
+    Rm {
+        blob_id: String,
+        /// Confirm exclusive access, no staged imports and all consumers accounted for.
+        #[arg(long, required = true)]
+        single_writer: bool,
+        /// New private recovery directory outside the workspace and repository.
+        #[arg(long)]
+        backup_dir: PathBuf,
+        #[command(flatten)]
+        scope: Protection,
+    },
+    /// Review unreferenced originals. Without --apply this never deletes anything.
+    Gc {
+        /// Apply only a previously reviewed, unchanged plan. Requires -C.
+        #[arg(long, requires_all = ["plan", "single_writer", "backup_dir"])]
+        apply: bool,
+        /// Digest from a prior read-only gc, not a list of arbitrary paths.
+        #[arg(long, requires = "apply")]
+        plan: Option<String>,
+        /// Confirm exclusive access, no staged imports and all consumers accounted for.
+        #[arg(long, requires = "apply")]
+        single_writer: bool,
+        /// New private recovery directory outside the workspace and repository.
+        #[arg(long, requires = "apply")]
+        backup_dir: Option<PathBuf>,
+        #[command(flatten)]
+        scope: Protection,
+    },
     /// Export a comparison stream; no original bytes.
     ExportJsonl,
     /// Rebuild from a trusted offline export in an empty directory.
@@ -151,6 +185,16 @@ enum Command {
         #[arg(long, requires = "library_id")]
         snapshot: Option<String>,
     },
+}
+
+#[derive(clap::Args)]
+struct Protection {
+    /// Additional restored workspace whose local references must be protected (repeatable).
+    #[arg(long, value_name = "DIR")]
+    protect: Vec<PathBuf>,
+    /// Trusted absolute old CLI for incompatible local backups (repeatable).
+    #[arg(long, value_name = "OLD_CLI")]
+    history_cli: Vec<PathBuf>,
 }
 
 fn input(path: &Path) -> Result<Box<dyn Read>> {
@@ -266,6 +310,15 @@ fn main() -> Result<()> {
     if let Command::PreviewScgi = command {
         return Ok(preview::run(root.as_deref())?);
     }
+    if matches!(
+        command,
+        Command::Rm { .. } | Command::Gc { apply: true, .. }
+    ) {
+        ensure!(
+            root.is_some(),
+            "destructive maintenance requires explicit -C DIR"
+        );
+    }
     let root = if let Some(path) = root {
         std::path::absolute(path)?
     } else {
@@ -274,6 +327,39 @@ fn main() -> Result<()> {
         home.join(".yapsb")
     };
     match command {
+        Command::Rm {
+            blob_id,
+            single_writer,
+            backup_dir,
+            scope,
+        } => {
+            ensure!(single_writer, "exclusive writer confirmation required");
+            return output(cleanup::run(
+                &root,
+                Operation::Remove {
+                    key: &blob_id,
+                    backup: &backup_dir,
+                },
+                &scope.protect,
+                &scope.history_cli,
+            )?);
+        }
+        Command::Gc {
+            apply,
+            plan,
+            single_writer,
+            backup_dir,
+            scope,
+        } => {
+            let op = match (apply, plan.as_deref(), single_writer, backup_dir.as_deref()) {
+                (false, None, false, None) => Operation::Review,
+                (true, Some(plan), true, Some(backup)) => Operation::Apply { plan, backup },
+                _ => anyhow::bail!(
+                    "gc deletion requires --apply --plan HASH --single-writer --backup-dir DIR"
+                ),
+            };
+            return output(cleanup::run(&root, op, &scope.protect, &scope.history_cli)?);
+        }
         Command::Pull {
             store,
             remote,
@@ -378,6 +464,17 @@ fn main() -> Result<()> {
         repository::has_database(&root)?,
         "no working database; use pull or bootstrap"
     );
+    let _reference_lock = if matches!(
+        command,
+        Command::Local { .. }
+            | Command::Replace { .. }
+            | Command::Import { .. }
+            | Command::Put { .. }
+    ) {
+        config.reference_lock(&root)?
+    } else {
+        None
+    };
     let mut sb = if write && !matches!(command, Command::Put { .. }) {
         SB::open(&path, &MODEL)?
     } else {
@@ -432,6 +529,11 @@ fn main() -> Result<()> {
         Command::ExportJsonl => transfer::export(&sb, io::BufWriter::new(io::stdout().lock())),
         Command::Get { id } => output(sb.get(id)?),
         Command::Thread { id } => output(thread::load(&sb, id)?),
+        Command::Refs { blob_id } => {
+            let key = domain::BlobId::parse(&blob_id)?;
+            let refs = yapsb::validation::blob_references(&sb, &key)?;
+            output(json!({"blob":key,"scope":"working_database","references":refs}))
+        }
         Command::Query { file } => output(sb.query(serde_json::from_slice(&bytes(&file)?)?)?),
         Command::Source { name, id } => {
             let query = json!({"class":"Base","filters":[{"field":"Base.sources","member":[{"field":"Base.sources[].name","op":"eq","value":name},{"field":"Base.sources[].id","op":"eq","value":id}]}],"limit":1});
@@ -468,6 +570,8 @@ fn main() -> Result<()> {
             Ok(())
         }
         Command::Help { .. }
+        | Command::Gc { .. }
+        | Command::Rm { .. }
         | Command::PreviewScgi
         | Command::Push { .. }
         | Command::Pull { .. }

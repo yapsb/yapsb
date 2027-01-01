@@ -14,6 +14,9 @@ use yapsb::{
     import, repository, validation, SB, SB_FILE,
 };
 
+mod codec;
+mod thumbnail;
+
 const MAX_BODY: usize = 1024;
 const MAX_BYTES: u64 = 32 * 1024 * 1024;
 const INVALID: &str = "400 Bad Request";
@@ -64,24 +67,44 @@ fn content_length(input: &mut impl Read) -> Result<usize> {
     Ok(size.try_into()?)
 }
 
-fn parse(body: &[u8]) -> Result<(i64, BlobId, u64)> {
+#[derive(Default, Deserialize, Debug, Clone, Copy)]
+#[serde(rename_all = "lowercase")]
+enum Variant {
+    #[default]
+    Original,
+    Thumbnail,
+}
+
+fn parse(body: &[u8]) -> Result<(i64, BlobId, u64, Variant)> {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields, rename_all = "camelCase")]
     struct Request {
         id: String,
         key: BlobId,
         max_bytes: u64,
+        #[serde(default)]
+        variant: Variant,
     }
     let request: Request = import::strict_json(body)?;
     ensure!((1..=MAX_BYTES).contains(&request.max_bytes));
+    if matches!(request.variant, Variant::Thumbnail) {
+        ensure!(request.max_bytes == thumbnail::MAX_OUTPUT as u64);
+    }
     Ok((
         decimal(&request.id)?.try_into()?,
         request.key,
         request.max_bytes,
+        request.variant,
     ))
 }
 
-fn load(root: Option<&Path>, id: i64, key: &BlobId, limit: u64) -> Result<Option<Vec<u8>>> {
+fn load(
+    root: Option<&Path>,
+    id: i64,
+    key: &BlobId,
+    limit: u64,
+    variant: Variant,
+) -> Result<Option<Vec<u8>>> {
     let root = std::path::absolute(root.context("explicit workspace required")?)?;
     ensure!(root.symlink_metadata()?.is_dir());
     let lock = File::open(&root)?;
@@ -93,11 +116,18 @@ fn load(root: Option<&Path>, id: i64, key: &BlobId, limit: u64) -> Result<Option
         let kind = object["type"].as_str().context("missing type")?;
         ensure!(validation::object_digests(kind, &object["data"])?.contains(key.as_str()));
     }
-    // Only touch the provider after verifying this owner's exact reference.
-    Config::load(&root)?.store(&root)?.get_limited(key, limit)
+    // Even a warm thumbnail must pass the same live owner check first.
+    let config = Config::load(&root)?;
+    match variant {
+        Variant::Original => config.store(&root)?.get_limited(key, limit),
+        Variant::Thumbnail => thumbnail::get(&root, &config, key),
+    }
 }
 
-fn process(root: Option<&Path>, mut input: impl Read) -> Result<Vec<u8>, &'static str> {
+fn process(
+    root: Option<&Path>,
+    mut input: impl Read,
+) -> Result<(&'static str, Vec<u8>), &'static str> {
     let size = content_length(&mut input).map_err(|_| INVALID)?;
     if size > MAX_BODY {
         return Err(TOO_LARGE);
@@ -105,22 +135,27 @@ fn process(root: Option<&Path>, mut input: impl Read) -> Result<Vec<u8>, &'stati
     // Never wait for EOF: the gateway is waiting for our reply on this socket.
     let mut body = [0; MAX_BODY];
     input.read_exact(&mut body[..size]).map_err(|_| INVALID)?;
-    let (id, key, limit) = parse(&body[..size]).map_err(|_| INVALID)?;
-    load(root, id, &key, limit)
+    let (id, key, limit, variant) = parse(&body[..size]).map_err(|_| INVALID)?;
+    let bytes = load(root, id, &key, limit, variant)
         .map_err(|_| MISSING)?
-        .ok_or(TOO_LARGE)
+        .ok_or(TOO_LARGE)?;
+    let mime = match variant {
+        Variant::Original => "application/octet-stream",
+        Variant::Thumbnail => "image/jpeg",
+    };
+    Ok((mime, bytes))
 }
 
 pub fn run(root: Option<&Path>) -> io::Result<()> {
-    let (status, bytes) = match process(root, io::stdin().lock()) {
-        Ok(bytes) => ("200 OK", bytes),
-        Err(status) => (status, Vec::new()),
+    let (status, mime, bytes) = match process(root, io::stdin().lock()) {
+        Ok((mime, bytes)) => ("200 OK", mime, bytes),
+        Err(status) => (status, "application/octet-stream", Vec::new()),
     };
     let mut out = io::stdout().lock();
     write!(
         out,
         "Status: {status}\r\n\
-        Content-Type: application/octet-stream\r\n\
+         Content-Type: {mime}\r\n\
         Content-Length: {}\r\n\
         Cache-Control: private, no-store\r\n\
         X-Content-Type-Options: nosniff\r\n\
@@ -209,6 +244,9 @@ mod tests {
             valid.replace('{', r#"{"id":"1","#),
             valid.replace('{', r#"{"extra":true,"#),
             valid.replace("maxBytes", "max_bytes"),
+            valid.replace('{', r#"{"variant":null,"#),
+            valid.replace('{', r#"{"variant":"poster","#),
+            valid.replace('{', r#"{"variant":"thumbnail","#),
             format!("{valid}{{}}"),
             format!(r#"["1","{key}",1]"#),
         ] {

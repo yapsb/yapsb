@@ -98,6 +98,22 @@ impl Config {
         }
     }
 
+    /// Keep a sibling workspace's local repository cleanup out of the gap
+    /// between checking a new reference and committing it.
+    pub fn reference_lock(&self, root: &Path) -> Result<Option<File>> {
+        let Provider::Local { path } = &self.storage else {
+            return Ok(None);
+        };
+        let repo = resolve(root, path)?;
+        crate::blobs::directory(&repo)?;
+        if !repo.try_exists()? {
+            return Ok(None);
+        }
+        let lock = File::open(repo)?;
+        fs2::FileExt::try_lock_shared(&lock).context("repository is locked")?;
+        Ok(Some(lock))
+    }
+
     /// Bind the local baseline to the selected repository, without credentials.
     pub(crate) fn target_id(&self, root: &Path) -> Result<String> {
         use sha2::{Digest, Sha256};
@@ -117,6 +133,16 @@ impl Config {
             }
         }
         Ok(hex::encode(hash.finalize()))
+    }
+
+    /// Cache keys must not follow a workspace when its storage target changes.
+    /// The caller supplies an existing canonical, private cache directory.
+    pub fn thumbnail_scope(&self, root: &Path, cache: &Path) -> Result<String> {
+        if let Provider::Local { path } = &self.storage {
+            let repo = resolve(root, path)?.canonicalize()?;
+            ensure!(!cache.starts_with(&repo) && !repo.starts_with(cache));
+        }
+        Ok(format!("{}:{}", self.library_id, self.target_id(root)?))
     }
 
     pub fn store(&self, root: &Path) -> Result<BlobStore> {

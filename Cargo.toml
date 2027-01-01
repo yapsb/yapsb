@@ -1,6 +1,6 @@
 [package]
 name = "yapsb"
-version = "0.6.1"
+version = "0.6.3"
 edition = "2021"
 description = "A personal archive built on Stuffbase with typed records, source tracking and content-addressed files"
 repository = "https://github.com/yapsb/yapsb"

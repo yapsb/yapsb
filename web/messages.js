@@ -8,6 +8,19 @@ export const identity = {
   },
 };
 
+// The same template handles mixed groups and the remaining time ranges.
+// The host resolves the projection against the active axes, never row values.
+export const byCreator = {
+  id:'yapsb.by-creator', title:'署名 · 时间 · 数量', group:true,
+  tree:{ use:'row', children:[
+    { use:'stack', children:[
+      { field:'Record.creator', as:'creator', renderer:identity.id },
+      { field:'Record.created', as:'created' },
+    ] },
+    { field:'$count', as:'count', valueRenderer:'sb.badge' },
+  ] },
+};
+
 export const conversation = {
   id:'yapsb.conversation', title:'会话 · 消息数', group:true, axis:'ChatMessage.group',
   select:{ room:{ field:'ChatMessage.group', renderer:identity.id }, count:'$count' },

@@ -1,8 +1,8 @@
-//! Write-side policy for a complete, already bound collection. No I/O.
-use crate::domain::{parent, Object};
+//! Write-side policy and explicit maintenance for a complete, already bound collection.
+use crate::domain::{parent, BlobField, BlobId, Object};
 use crate::markdown::{self, Occurrence, Target};
 use anyhow::{bail, ensure, Context, Result};
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use stuffbase::date_time;
 use stuffbase::schema::{Address, Leaf};
@@ -133,9 +133,50 @@ fn check_acyclic(edges: &BTreeMap<u128, BTreeSet<u128>>, relation: &str) -> Resu
     Ok(())
 }
 
+/// Report every use of an exact key in verified metadata. Do not read the blob store.
+pub fn blob_references(sb: &crate::SB<'_>, key: &BlobId) -> Result<Vec<Value>> {
+    sb.verify()?;
+    let items = sb
+        .ids()?
+        .into_iter()
+        .map(|id| Ok((id, sb.get(id)?)))
+        .collect::<Result<Items>>()?;
+    let mut references = Vec::new();
+    let keys = validate_all_with(&items, |id, kind, blob, field| {
+        if blob != key {
+            return;
+        }
+        let (field, position) = match field {
+            BlobField::SourceOriginal => ("Base.sources[].original", None),
+            BlobField::FileBlob => ("File.blob", None),
+            BlobField::EntryBlob(p) => ("FileCollection.entries[].blob", Some(p)),
+            BlobField::WritingBody => ("Writing.body", None),
+        };
+        let mut location = json!({"id":id, "type":kind, "field":field});
+        if let Some(p) = position {
+            location["position"] = json!(p.to_string());
+        }
+        references.push(location);
+    })
+    .map_err(|_| anyhow::anyhow!("domain validation failed during blob reference lookup"))?;
+    ensure!(
+        keys.contains(key.as_str()) != references.is_empty(),
+        "blob references disagree with validated keys"
+    );
+    Ok(references)
+}
+
 /// Validate a final snapshot and return the complete keys required from the blob store.
 /// Typed links and Markdown destinations must all be bound at this point.
 pub fn validate_all(items: &BTreeMap<i64, Value>) -> Result<BTreeSet<String>> {
+    validate_all_with(items, |_, _, _, _| {})
+}
+
+// Observe uses before deduplication. Results are only valid if the entire pass succeeds.
+fn validate_all_with(
+    items: &Items,
+    mut observe: impl FnMut(i64, &str, &BlobId, BlobField),
+) -> Result<BTreeSet<String>> {
     let mut keys = BTreeSet::new();
     let mut groups = BTreeMap::new();
     let mut replies = BTreeMap::new();
@@ -157,9 +198,11 @@ pub fn validate_all(items: &BTreeMap<i64, Value>) -> Result<BTreeSet<String>> {
             _ => Ok(()),
         })
         .with_context(|| format!("{kind} #{id}"))?;
-        item.visit_blobs(|id| {
-            keys.insert(id.as_str().to_owned());
-        });
+        let mut record_blob = |blob: &BlobId, field| {
+            keys.insert(blob.as_str().to_owned());
+            observe(id, kind, blob, field);
+        };
+        item.visit_blob_fields(&mut record_blob);
         // Read source keys by reference; omitted parents mean an empty source set.
         if let Ok(entries) = crate::domain::sources(kind, data) {
             for entry in entries {
@@ -171,9 +214,7 @@ pub fn validate_all(items: &BTreeMap<i64, Value>) -> Result<BTreeSet<String>> {
         }
         for occurrence in links {
             match occurrence.target {
-                Target::Blob(id) => {
-                    keys.insert(id.as_str().to_owned());
-                }
+                Target::Blob(blob) => record_blob(&blob, BlobField::WritingBody),
                 Target::Entity(Address::Stored(to)) => check_link(items, to, "Base")?,
                 _ => bail!("unresolved Markdown reference in #{id}"),
             }
@@ -239,6 +280,61 @@ pub fn validate_all(items: &BTreeMap<i64, Value>) -> Result<BTreeSet<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blob_references_preserve_uses_without_disclosing_content() -> Result<()> {
+        use crate::domain::{File, FileCollection, Writing, MODEL};
+        let mut sb = crate::SB::memory(&MODEL)?;
+        let key = "ab".repeat(32) + ".txt";
+        let other = "ab".repeat(32) + ".md";
+        let sources = json!([
+            {"name":"demo", "id":other, "original":key},
+            {"name":"demo", "id":"private", "path":"private/path", "original":key}
+        ]);
+        let file = sb.insert(&serde_json::from_value::<File>(json!({
+            "blob":key,
+            "content":{"title":"private", "record":{"tags":[other], "base":{"sources":sources}}}
+        }))?)?;
+        let pages = sb.insert(&serde_json::from_value::<FileCollection>(json!({
+            "entries":{"positioned":[
+                {"position":"-7", "value":{"title":"first", "blob":key}},
+                {"position":"9223372036854775807", "value":{"title":"last", "blob":key}}
+            ]}
+        }))?)?;
+        let body = format!(
+            "![image][ref] [text][ref] blob:{other} `[link](blob:{key})`\n\n\
+             ```\n[link](blob:{other})\n```\n\n[ref]: blob:{key}"
+        );
+        let writing = sb.insert(&serde_json::from_value::<Writing>(json!({"body":body}))?)?;
+        assert_eq!(crate::verify_domain(&sb)?, BTreeSet::from([key.clone()]));
+        assert_eq!(
+            blob_references(&sb, &BlobId::parse(&key)?)?,
+            vec![
+                json!({"id":file,"type":"File","field":"File.blob"}),
+                json!({"id":file,"type":"File","field":"Base.sources[].original"}),
+                json!({"id":file,"type":"File","field":"Base.sources[].original"}),
+                json!({
+                    "id":pages, "type":"FileCollection",
+                    "field":"FileCollection.entries[].blob", "position":"-7"
+                }),
+                json!({
+                    "id":pages, "type":"FileCollection",
+                    "field":"FileCollection.entries[].blob", "position":"9223372036854775807"
+                }),
+                json!({"id":writing,"type":"Writing","field":"Writing.body"}),
+                json!({"id":writing,"type":"Writing","field":"Writing.body"}),
+            ]
+        );
+        assert!(blob_references(&sb, &BlobId::parse(&other)?)?.is_empty());
+
+        // Even an unrelated, structurally valid record can invalidate the whole snapshot.
+        sb.insert(&serde_json::from_value::<Writing>(
+            json!({"body":"[x](entity:999)"}),
+        )?)?;
+        assert!(blob_references(&sb, &BlobId::parse(&key)?).is_err());
+        assert!(blob_references(&sb, &BlobId::parse(&other)?).is_err());
+        Ok(())
+    }
 
     #[test]
     fn date_precision_and_ranges() {

@@ -1,4 +1,20 @@
 import { reference, previewButton } from './original.js';
+import { imageViewer, videoViewer, audioViewer } from '../media.js';
+
+function cover(ctx, entry, open) {
+  if (!ctx.thumbnail) return;
+  const kind = [[imageViewer,'image'],[videoViewer,'video'],[audioViewer,'audio']]
+    .find(([viewer]) => viewer.extensions.includes(entry.extension))?.[1]
+    ?? (entry.extension === 'pdf' ? 'pdf' : null);
+  if (kind) return ctx.thumbnail({ ...entry, kind },open);
+}
+
+function placeholder(ctx,entry) {
+  const face = ctx.el('span','yapsb-document');
+  face.append(ctx.el('strong','',entry.extension.toUpperCase()));
+  if (ctx.preview) face.append(previewButton(ctx,[entry]));
+  return face;
+}
 
 function fileLabel(ctx, entries, index, title) {
   const { el } = ctx;
@@ -20,10 +36,33 @@ export const fileReference = {
   },
 };
 
+// Explicitly opt in. Old views and ordinary file cards stay metadata-only.
+export const thumbnailField = {
+  id:'yapsb.thumbnail', title:'媒体缩略图', kind:['Token'], field:'File.blob',
+  render(ctx) {
+    const entry = reference(ctx.value,ctx.id);
+    return cover(ctx,entry) ?? fileLabel(ctx,[entry],0);
+  },
+};
+
+export const mediaCard = {
+  id:'yapsb.media', title:'媒体卡片', target:'File',
+  select:{ blob:{ field:'File.blob',valueRenderer:thumbnailField.id }, title:'Content.title' },
+  render(ctx) {
+    const card = ctx.el('div','yapsb-media');
+    const entry = reference(ctx.raw('blob'),ctx.id,ctx.raw('title'));
+    if (ctx.format('blob') === thumbnailField.id) card.append(cover(ctx,entry) ?? placeholder(ctx,entry));
+    else card.append(ctx.field('blob'));
+    card.append(ctx.raw('title') ? ctx.field('title') : entry.title);
+    return card;
+  },
+};
+
 export const file = {
   id:'yapsb.file', title:'文件卡片', target:'File', auto:true,
   select:{ title:'Content.title', blob:'File.blob' },
   render(ctx) {
+    if (ctx.format?.('blob')) return mediaCard.render(ctx);
     const title = ctx.raw('title');
     return fileLabel(ctx,[reference(ctx.raw('blob'),ctx.id,title)],0,title && ctx.field('title'));
   },
@@ -48,6 +87,24 @@ export const collection = {
     const entries = data.entries.positioned
       ? data.entries.positioned.map(({ value, position }) => reference(value.blob,ctx.id,value.title,position))
       : data.entries.map((value,i) => reference(value.blob,ctx.id,value.title,String(i)));
+    if (ctx.thumbnail) {
+      const toggle = el('button','yapsb-preview','显示缩略图');
+      toggle.type = 'button';
+      toggle.setAttribute('aria-pressed','false');
+      toggle.onclick = () => {
+        const visible = list.classList.toggle('is-gallery');
+        toggle.textContent = visible ? '返回清单' : '显示缩略图';
+        toggle.setAttribute('aria-pressed',String(visible));
+        if (visible && !list.dataset.mounted) {
+          list.dataset.mounted = 'true';
+          entries.forEach((entry,i) => {
+            const image = cover(ctx,entry,()=>ctx.preview(entries,i));
+            if (image) list.children[i].prepend(image);
+          });
+        }
+      };
+      section.append(toggle);
+    }
     for (const [i,{ position }] of entries.entries()) {
       const line = el('li');
       line.append(el('code','',position),fileLabel(ctx,entries,i));

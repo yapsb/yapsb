@@ -176,6 +176,37 @@ fn require_idle(root: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Check the repository head independently of the working copy. A local edit
+/// may have removed a reference that still exists in the published snapshot.
+pub(crate) fn cleanup_head(
+    root: &Path,
+    cfg: &Config,
+    store: &BlobStore,
+) -> Result<Option<(String, std::collections::BTreeSet<String>)>> {
+    require_idle(root)?;
+    standalone(root)?;
+    for marker in ["legacy-keys.jsonl", "library-id"] {
+        ensure!(
+            !present(&root.join(marker))?,
+            "legacy workspace; stop cleanup"
+        );
+    }
+    let base = baseline(root, cfg)?;
+    let tmp = tempfile::tempdir()?;
+    let archive = tmp.path().join("snapshot");
+    let remote = download(store, &archive)?;
+    ensure!(
+        remote.as_ref() == base.as_ref().map(|b| &b.snapshot_sha256),
+        "repository head and baseline differ; refusing cleanup"
+    );
+    let Some(hash) = remote else { return Ok(None) };
+    let path = tmp.path().join(SB_FILE);
+    sync::unpack(&archive, &cfg.library_id, &path)?;
+    let sb = SB::open_readonly(path, &MODEL)?;
+    sb.verify()?;
+    Ok(Some((hash, verify_domain(&sb)?)))
+}
+
 pub fn push(
     root: &Path,
     cfg: &Config,

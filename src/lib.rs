@@ -2,6 +2,7 @@
 pub mod blobs;
 pub mod config;
 pub mod domain;
+mod history;
 pub mod import;
 pub mod markdown;
 pub mod repository;

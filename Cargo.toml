@@ -1,6 +1,6 @@
 [package]
 name = "yapsb"
-version = "0.6.3"
+version = "0.6.4"
 edition = "2021"
 description = "A personal archive built on Stuffbase with typed records, source tracking and content-addressed files"
 repository = "https://github.com/yapsb/yapsb"
@@ -8,7 +8,7 @@ license = "MIT"
 publish = false
 
 [dependencies]
-stuffbase = { git = "https://github.com/stuffbase/stuffbase.git", rev = "96709f192174f9a45daf3e4542d59b381b731b6d", features = ["http"] }
+stuffbase = { git = "https://github.com/stuffbase/stuffbase.git", rev = "be205d01a5e00b33629cfb592657fd520d2654c5", features = ["http"] }
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 fs2 = "0.4"

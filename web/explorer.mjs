@@ -13,6 +13,7 @@ import { assemble } from './assemble.mjs';
 import { fixtures, gatewayFixtures, checkPreviews } from './preview-tests.mjs';
 import { thumbnailGateway, checkGallery } from './thumbnail-tests.mjs';
 import { checkGroupView, groupFixtures } from './group-tests.mjs';
+import { createSavedViews, savedLink, saveView } from './saved-tests.mjs';
 
 const { chromium } = createRequire(import.meta.url)('playwright-core');
 const project = fileURLToPath(new URL('../',import.meta.url));
@@ -72,6 +73,8 @@ try {
   const blob = put('txt','abc');
   const {bindings} = cli(['import',resolve(project,'examples/library.json')]);
   cli(['import',resolve(project,'examples/increment.yaml'),'--format','yaml']);
+  const member = String(bindings.find(b=>b.key === 'crew').id);
+  cli(['local','-'],JSON.stringify({type:'Identity',data:{members:[{identity:member}]}}));
   if (groups) groupFixtures(cli,bindings);
   browser = await chromium.launch({ headless:!preview, executablePath:process.env.BROWSER_EXE, args:['--disable-gpu'] });
   const collection = await fixtures({ browser, put, cli, blob });
@@ -100,7 +103,7 @@ try {
   }
   if (demo) await page.exposeBinding('readSyntheticOriginal',async ({ frame },key,maxBytes)=>
     (await cat(frame,{key,maxBytes})).toString('base64'));
-  const errors = [], queries = [], paths = new Set();
+  const errors = [], queries = [], paths = new Set(), writes = [];
   page.on('pageerror',e=>errors.push(e.message));
   page.on('response',res=>{ if (!res.ok()) errors.push(`${res.status()} ${res.url()}`); });
   const failure = Promise.withResolvers();
@@ -126,6 +129,7 @@ try {
     if (path.startsWith('/api/')) {
       paths.add(path);
       if (path === '/api/query') queries.push(request.postDataJSON());
+      if (path === '/api/saved' && request.method() !== 'GET') writes.push(request.postDataJSON().name);
       return route.continue();
     }
     assert.match(path,/^\/(?:index\.html|(?:yapsb\/)?[a-z-]+\.(?:js|css)|pdf(?:\.worker)?\.mjs)?$/);
@@ -133,7 +137,16 @@ try {
   }
   // Route assertions must still unwind through the synthetic workspace cleanup.
   await page.context().route('**/*',route=>handle(route).catch(failure.reject));
-  await Promise.race([failure.promise,page.goto(url.href)]);
+  const [savedResponse] = await Promise.race([failure.promise,Promise.all([
+    page.waitForResponse(r=>r.url().endsWith('/api/saved')),
+    page.goto(url.href),
+  ])]);
+  assert.equal(savedResponse.request().method(),'GET');
+  assert.deepEqual((await savedResponse.json()).items,[]);
+  await page.locator('.schema-row').first().waitFor();
+  assert.deepEqual(queries[0].select,{});
+  assert.deepEqual(writes,[]);
+  assert.equal(await page.locator('#sidebar a').count(),0);
   if (groups && !preview) {
     await Promise.race([failure.promise,checkGroupView(page,url,queries)]);
     assert.deepEqual(errors,[]);
@@ -151,28 +164,20 @@ async function exercise(page,url,queries,paths,errors) {
     if (process.env.SCREEN_DIR) await page.screenshot({path:join(process.env.SCREEN_DIR,`smart-${name}.png`)});
   };
   const fits = async () => assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
-  await page.locator('.schema-row').first().waitFor();
-  assert.deepEqual(queries[0].select,{});
-  await page.click('#view-ChatMessage');
+  await createSavedViews(page,url);
+  await savedLink(page,'剧组会话').click();
   const group = page.locator('.view-group').filter({hasText:'纸月剧场道具组'});
   await group.waitFor();
   const grouped = queries.at(-1);
   assert.deepEqual(grouped.group.by,['ChatMessage.group']);
+  assert.deepEqual(grouped.group.sort,[{ field:'$count',dir:'desc' }]);
   assert.deepEqual(grouped.sort,[{ field:'ChatMessage.position',dir:'asc' }]);
   assert.equal(grouped.presentation,undefined);
-  const supports = await page.evaluate(async () => (await (await fetch('/api/model')).json()).savedPresentation === true);
-  if (supports) {
-    await page.click('#save-query');
-    await page.fill('#saved-name','按会话阅读');
-    await page.click('#saved-submit');
-    await page.locator('#saved-list a[aria-current=page]').waitFor();
-    await page.reload();
-    await page.locator('#saved-list a[aria-current=page]').waitFor();
-  } else {
-    await page.click('#save-query');
-    assert.equal(await page.textContent('#saved-submit'),'仅保存查询和布局');
-    await page.click('#saved-cancel');
-  }
+  await page.reload();
+  await group.waitFor();
+  await savedLink(page,'剧组会话').waitFor();
+  assert.equal(await savedLink(page,'剧组会话').getAttribute('aria-current'),'page');
+  assert.deepEqual(queries.at(-1),grouped);
   await group.click();
   const messages = page.locator('.yapsb-message');
   await messages.nth(1).waitFor();
@@ -213,12 +218,12 @@ async function exercise(page,url,queries,paths,errors) {
   await page.locator('#detail .yapsb-file').waitFor();
   await page.goBack();
   await messages.nth(1).waitFor();
-  await page.click('#view-FileCollection');
+  await savedLink(page,'舞台资料集').click();
   await page.locator('.view-record .record-open').last().click();
   await page.locator('.yapsb-entries li').nth(1).waitFor();
   assert.deepEqual(await page.locator('.yapsb-entries code').allTextContents(),['-5','33']);
   await page.goBack();
-  await page.click('#view-Writing');
+  await savedLink(page,'剧场手记').click();
   await page.locator('.yapsb-article').first().waitFor();
   await page.click('#select');
   const picker = page.locator('[aria-label="记录展示"]');
@@ -240,12 +245,20 @@ async function exercise(page,url,queries,paths,errors) {
   await page.click('.select-apply');
   await page.locator('.projection-list dl').first().waitFor();
   assert.equal(queries.at(-1).select.body,undefined);
-  if (supports) {
-    await page.click('#saved-list a');
-    await group.waitFor();
-    assert.deepEqual(queries.at(-1),grouped);
-  }
-  // Build the same render tree from the field flyout, without a preset.
+  assert.equal(await page.locator('.yapsb-article').count(),0);
+  assert.equal(await page.locator('#saved-list a[aria-current=page]').count(),0);
+  await page.goto(url.href+'#?type=Identity');
+  await page.locator('.record.schema-row').first().waitFor();
+  await page.click('#select');
+  await picker.selectOption('yapsb.room-label');
+  await page.click('.select-apply');
+  await page.locator('.yapsb-members .yapsb-identity').first().waitFor();
+  assert.equal(queries.at(-1).select.members.field,'Identity.members[].identity');
+  await page.locator('.view-record > .yapsb-identity').filter({hasText:'纸月剧场道具组'}).waitFor();
+  await savedLink(page,'剧组会话').click();
+  await group.waitFor();
+  assert.deepEqual(queries.at(-1),grouped);
+  // Customize a fresh query independently of the saved view.
   await page.goto(url.href+'#?type=ChatMessage');
   await page.locator('.record.schema-row').first().waitFor();
   await page.click('#select');
@@ -260,12 +273,7 @@ async function exercise(page,url,queries,paths,errors) {
   await page.reload();
   await page.locator('.yapsb-bubble .view-grid').first().waitFor();
   assert.equal(page.url(),manual);
-  if (supports) {
-    await page.click('#save-query');
-    await page.fill('#saved-name','网格内容');
-    await page.click('#saved-submit');
-    await page.locator('#saved-list a[aria-current=page]').filter({hasText:'网格内容'}).waitFor();
-  }
+  await saveView(page,'网格内容');
   await page.click('#select');
   await page.click('.select-expand[value=sender]');
   await page.selectOption('[aria-label="关联项展示"]','sb.stack');
@@ -290,5 +298,5 @@ async function exercise(page,url,queries,paths,errors) {
     assert.equal(page.url(),before);
     assert.deepEqual(errors,[`403 ${new URL('/preview',url)}`]);
   }
-  console.log(`PASS: smart views, mixed content, verified previews, responsive layouts, field drafts, fallback, sparse entries; savedPresentation=${supports}, localPicker=${localPicker}, gateway=${gateway}`);
+  console.log(`PASS: empty sidebar, saved views, mixed content, verified previews, responsive layouts, field drafts, fallback, sparse entries; localPicker=${localPicker}, gateway=${gateway}`);
 }

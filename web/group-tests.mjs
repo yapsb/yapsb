@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
+import { savedLink, saveView } from './saved-tests.mjs';
 
 // Enough distinct times to require multiple adaptive cuts after the first drill.
 export function groupFixtures(cli,bindings) {
@@ -28,7 +29,6 @@ export async function checkGroupView(page,url,queries) {
   const shot = async name => {
     if (process.env.SCREEN_DIR) await page.screenshot({path:join(process.env.SCREEN_DIR,`groups-${name}.png`)});
   };
-  await page.locator('.schema-row').first().waitFor();
   await query(()=>page.goto(`${url}#?${params}`));
   await page.locator('.bucket').first().waitFor();
   await page.click('#select');
@@ -83,10 +83,7 @@ export async function checkGroupView(page,url,queries) {
   assert.equal(await picker.inputValue(),'yapsb.by-creator');
   assert.doesNotMatch(await page.locator('#select-editor').textContent(),/不可用/);
   await page.keyboard.press('Escape');
-  await page.click('#save-query');
-  await page.fill('#saved-name','范围内手记');
-  await page.click('#saved-submit');
-  await page.locator('#saved-list a[aria-current=page]').waitFor();
+  await saveView(page,'范围内手记');
   await query(()=>page.goBack());
   await first.locator('.yapsb-identity').waitFor();
   assert.equal(page.url(),original);
@@ -98,7 +95,7 @@ export async function checkGroupView(page,url,queries) {
   assert.equal(await page.textContent('#summary'),summary);
   await query(()=>page.goBack());
   await first.locator('.yapsb-identity').waitFor();
-  await query(()=>page.click('#saved-list a'));
+  await query(()=>savedLink(page,'范围内手记').click());
   await first.locator('.view-badge').waitFor();
   assert.equal(page.url(),rangeUrl);
   assert.equal(await page.textContent('#summary'),summary);

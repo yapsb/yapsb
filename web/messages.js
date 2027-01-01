@@ -8,6 +8,19 @@ export const identity = {
   },
 };
 
+// Only expand members when this label is explicitly chosen. Never infer a
+// person's identity or replace a named room with its participants.
+export const roomLabel = {
+  id:'yapsb.room-label', title:'会话名称或成员', target:'Identity',
+  select:{ ...identity.select, members:{ field:'Identity.members[].identity', renderer:identity.id, limit:5 } },
+  render(ctx) {
+    if (ctx.raw('name') || ctx.raw('account') || !ctx.raw('members')?.items.length) return identity.render(ctx);
+    const names = ctx.el('span','yapsb-members');
+    names.append(ctx.field('members'));
+    return names;
+  },
+};
+
 // The same template handles mixed groups and the remaining time ranges.
 // The host resolves the projection against the active axes, never row values.
 export const byCreator = {

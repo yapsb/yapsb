@@ -5,6 +5,9 @@
 .yapsb-preview:hover,.projection .yapsb-preview:hover { border-color:var(--accent); }
 .yapsb-markdown .yapsb-preview { display:inline; min-height:0; font-size:inherit; padding:1px 7px; background:var(--tint); vertical-align:baseline; }
 .yapsb-conversation { justify-content:space-between; flex-wrap:wrap; }
+.yapsb-members > .view-stack { display:flex; flex-wrap:wrap; gap:4px 12px; }
+.yapsb-members .view-related { gap:4px; }
+.yapsb-conversation > .view-badge { margin-inline-start:auto; white-space:nowrap; }
 .yapsb-ext { background:var(--tint); color:var(--accent); padding:10px 6px; min-width:42px; text-align:center; border-radius:5px 12px 5px 5px; font:600 12px/1.4 var(--mono); max-width:38%; }
 .yapsb-reader { max-width:70ch; margin:0 auto 2rem; padding-bottom:2rem; border-bottom:1px solid var(--line); font-size:16px; overflow-wrap:anywhere; }
 .yapsb-reader h2 { margin-bottom:1em; }

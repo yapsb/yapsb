@@ -1,6 +1,7 @@
 // Test-only synthetic bytes. Not included in the assembled browser.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { savedLink } from './saved-tests.mjs';
 
 export async function fixtures({ browser, put, cli, blob }) {
   const file = (title,blob) => cli(['local','-'],JSON.stringify({type:'File',data:{content:{title},blob}}));
@@ -97,8 +98,8 @@ export async function checkPreviews({page,first,shot,reads,localPicker,fits,owne
     assert.deepEqual(reads,[owners.file]);
     await checkText(page.locator('.yapsb-bubble .yapsb-markdown .yapsb-preview'),owners.writing);
   }
-  // Use the existing presets and return without losing the query.
-  await page.click('#view-FileCollection');
+  // Open saved queries and return without losing the original drill-down.
+  await savedLink(page,'舞台资料集').click();
   await page.locator('.view-record .record-open').last().click();
   const entries = page.locator('.yapsb-entries');
   await entries.locator('.yapsb-preview').first().click();
@@ -126,7 +127,7 @@ export async function checkPreviews({page,first,shot,reads,localPicker,fits,owne
   ]);
   await page.goBack();
   await dialog.waitFor({state:'detached'});
-  await page.click('#view-File');
+  await savedLink(page,'剧场文件').click();
   const show = name => page.locator('.view-record').filter({hasText:name}).locator('.yapsb-preview').click();
   const before = reads.length;
   await show('示例.bin');
@@ -156,7 +157,7 @@ export async function checkPreviews({page,first,shot,reads,localPicker,fits,owne
   await page.locator('#detail .yapsb-preview').filter({hasText:'预览来源原件'}).click();
   await text.waitFor();
   await close();
-  await page.click('#view-Writing');
+  await savedLink(page,'剧场手记').click();
   await page.locator('.yapsb-markdown .yapsb-preview').first().click();
   await text.waitFor();
   await close();

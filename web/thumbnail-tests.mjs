@@ -2,6 +2,7 @@
 // its owner checks, cache and codecs, rather than returning fixture originals.
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
+import { savedLink, saveView } from './saved-tests.mjs';
 
 export function thumbnailGateway({bin,work,env,cache},request) {
   const body = JSON.stringify(request);
@@ -24,7 +25,19 @@ export function thumbnailGateway({bin,work,env,cache},request) {
 
 export async function checkGallery({page,covers,reads,shot,queries}) {
   const before = page.url(), originals = reads.length;
-  await page.click('#view-Gallery');
+  await savedLink(page,'剧场文件').click();
+  await page.locator('.view-record .yapsb-file').first().waitFor();
+  await page.click('#grid');
+  await page.locator('.projection-grid .yapsb-file').first().waitFor();
+  assert.deepEqual(covers,[]);
+  await page.click('#select');
+  await page.selectOption('[aria-label="记录展示"]','yapsb.media');
+  await page.click('.select-apply');
+  await page.locator('.projection-grid .yapsb-media').first().waitFor();
+  await saveView(page,'分镜画廊');
+  await savedLink(page,'剧场文件').click();
+  await page.locator('.projection-list .yapsb-file').first().waitFor();
+  await savedLink(page,'分镜画廊').click();
   const rows = page.locator('.projection-grid .view-record');
   const first = rows.filter({hasText:'纸月初升.png'}).first();
   const last = rows.filter({hasText:'分镜 12'});
@@ -64,7 +77,7 @@ export async function checkGallery({page,covers,reads,shot,queries}) {
   assert.ok(left.right < right.left);
   await shot('gallery-mobile');
   await page.setViewportSize({width:1240,height:820});
-  await page.click('#view-FileCollection');
+  await savedLink(page,'舞台资料集').click();
   await page.locator('.view-record .record-open').last().click();
   assert.equal(await page.locator('.sb-thumbnail').count(),0);
   await page.getByText('显示缩略图',{exact:true}).click();

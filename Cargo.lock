@@ -867,8 +867,8 @@ checksum = "7da8b5736845d9f2fcb837ea5d9e2628564b3b043a70948a3f0b778838c5fb4f"
 
 [[package]]
 name = "stuffbase"
-version = "0.5.0"
-source = "git+https://github.com/stuffbase/stuffbase.git?rev=96709f192174f9a45daf3e4542d59b381b731b6d#96709f192174f9a45daf3e4542d59b381b731b6d"
+version = "0.5.1"
+source = "git+https://github.com/stuffbase/stuffbase.git?rev=be205d01a5e00b33629cfb592657fd520d2654c5#be205d01a5e00b33629cfb592657fd520d2654c5"
 dependencies = [
  "anyhow",
  "chrono",
@@ -887,7 +887,7 @@ dependencies = [
 [[package]]
 name = "stuffbase-schema"
 version = "0.2.0"
-source = "git+https://github.com/stuffbase/stuffbase.git?rev=96709f192174f9a45daf3e4542d59b381b731b6d#96709f192174f9a45daf3e4542d59b381b731b6d"
+source = "git+https://github.com/stuffbase/stuffbase.git?rev=be205d01a5e00b33629cfb592657fd520d2654c5#be205d01a5e00b33629cfb592657fd520d2654c5"
 dependencies = [
  "serde",
  "serde_json",
@@ -1198,7 +1198,7 @@ checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 
 [[package]]
 name = "yapsb"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "anyhow",
  "clap",
